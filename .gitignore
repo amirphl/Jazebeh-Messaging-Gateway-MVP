@@ -1,0 +1,8 @@
+.env.app
+.env.db
+*.dump
+*.log
+jazebeh
+coverage.out
+swagger/swagger-ui*.js
+swagger/swagger-ui*.css
