@@ -1,0 +1,1216 @@
+openapi: 3.1.0
+info:
+  title: Jazebeh Messaging Gateway API
+  version: 1.0.0
+  summary: Unified customer API for sending and tracking messages through Jazebeh.
+  description: 'Provider-neutral API for Jazebeh customers. Version 1 supports SMS. A 202 response means Jazebeh
+    has durably accepted the request; it does not mean the provider accepted the message or that the handset received
+    it. Every send operation requires an Idempotency-Key. Message batches are accepted atomically by Jazebeh; provider
+    submission and delivery outcomes are tracked independently per message. Go MVP profile: finance is disabled.
+    See x-mvp-profile and Account operations.'
+  contact:
+    name: Jazebeh API Support
+    url: https://jazebeh.ir
+  license:
+    name: Proprietary
+servers:
+- url: /v1
+  description: Current gateway host (local development or production)
+- url: https://api.jazebeh.ir/v1
+  description: Production (hostname is configurable)
+tags:
+- name: Messages
+  description: Submit and track outbound messages.
+- name: Senders
+  description: Sender numbers assigned to the authenticated customer.
+- name: Account
+  description: Customer wallet and ledger.
+- name: Reports
+  description: Message detail and aggregate reporting.
+- name: Inbound
+  description: Inbound SMS synchronized from the configured provider.
+security:
+- ApiKeyAuth: []
+paths:
+  /messages:
+    post:
+      tags:
+      - Messages
+      operationId: createMessage
+      summary: Submit one SMS message
+      description: Durably accepts one message after authentication, sender validation and idempotency validation.
+        Provider submission is asynchronous. Finance is disabled in this MVP. Requires the messages:send scope.
+      x-required-scopes:
+      - messages:send
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/RequestIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SendMessageRequest'
+            examples:
+              basic:
+                value:
+                  client_message_id: order-2026-000001
+                  sender_id: snd_01JAZE...
+                  recipient: '989121234567'
+                  body: Your verification code is 123456.
+                  message_type: otp
+                  client_reference: order-2026-000001
+                  delivery_options:
+                    retry_count: 2
+                    validity_period_seconds: 3600
+      responses:
+        '202':
+          description: Message durably accepted by Jazebeh.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/XRateLimitLimit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/XRateLimitRemaining'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AcceptedMessageResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/Unprocessable'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /messages/batch:
+    post:
+      tags:
+      - Messages
+      operationId: createMessageBatch
+      summary: Submit a batch of SMS messages
+      description: Atomically accepts the complete customer batch. If any item is invalid, no item is accepted.
+        The Candoo adapter later splits accepted messages into batches of at most 100. Maximum public batch size
+        is 1000 (configurable downward). Finance is disabled.
+      x-required-scopes:
+      - messages:send
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/RequestIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SendMessageBatchRequest'
+            examples:
+              batch:
+                value:
+                  messages:
+                  - client_message_id: batch-001
+                    sender_id: snd_01JAZE...
+                    recipient: '989121234567'
+                    body: Your order has shipped.
+                    message_type: informational
+                  - client_message_id: batch-002
+                    sender_id: snd_01JAZE...
+                    recipient: '989351234567'
+                    body: Your order has shipped.
+                    message_type: informational
+      responses:
+        '202':
+          description: All items durably accepted by Jazebeh.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/XRateLimitLimit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/XRateLimitRemaining'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AcceptedMessageBatchResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/Unprocessable'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /messages/{message_id}:
+    get:
+      tags:
+      - Messages
+      operationId: getMessage
+      summary: Get message status
+      x-required-scopes:
+      - messages:read
+      parameters:
+      - name: message_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          description: Message status and verification state; financial_state is a compatibility placeholder.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageDetail'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /messages/lookup:
+    post:
+      tags:
+      - Messages
+      operationId: lookupMessages
+      summary: Look up multiple messages
+      description: Use a bounded list of Jazebeh message IDs and/or client message IDs. Results are tenant-scoped.
+      x-required-scopes:
+      - messages:read
+      parameters:
+      - $ref: '#/components/parameters/RequestIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MessageLookupRequest'
+      responses:
+        '200':
+          description: Matching messages.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageLookupResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /senders:
+    get:
+      tags:
+      - Senders
+      operationId: listSenders
+      summary: List assigned sender numbers
+      x-required-scopes:
+      - senders:read
+      parameters:
+      - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          description: Sender numbers assigned to this tenant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SenderList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /account/balance:
+    get:
+      tags:
+      - Account
+      operationId: getAccountBalance
+      summary: Get customer wallet balance
+      x-required-scopes:
+      - account:read
+      parameters:
+      - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '501':
+          $ref: '#/components/responses/FinanceDisabled'
+      description: Reserved for the full gateway. Authenticated callers with account:read receive 501 FINANCE_DISABLED
+        in the Go MVP.
+  /account/ledger:
+    get:
+      tags:
+      - Account
+      operationId: listAccountLedger
+      summary: List wallet ledger entries
+      x-required-scopes:
+      - account:read
+      parameters:
+      - name: cursor
+        in: query
+        schema:
+          type: string
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 1000
+          default: 100
+      - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '501':
+          $ref: '#/components/responses/FinanceDisabled'
+      description: Reserved for the full gateway. Authenticated callers with account:read receive 501 FINANCE_DISABLED
+        in the Go MVP.
+  /reports/messages:
+    get:
+      tags:
+      - Reports
+      operationId: listMessageReport
+      summary: Query detailed message report
+      description: Supports filtering by date range, provider, message type, sender, normalized status and client
+        reference. Uses cursor pagination. All records are retained in PostgreSQL for this MVP.
+      x-required-scopes:
+      - reports:read
+      parameters:
+      - name: from
+        in: query
+        required: true
+        schema:
+          type: string
+          format: date-time
+      - name: to
+        in: query
+        required: true
+        schema:
+          type: string
+          format: date-time
+      - name: provider_id
+        in: query
+        schema:
+          type: string
+      - name: message_type
+        in: query
+        schema:
+          $ref: '#/components/schemas/MessageType'
+      - name: sender_id
+        in: query
+        schema:
+          type: string
+      - name: status
+        in: query
+        schema:
+          $ref: '#/components/schemas/MessageState'
+      - name: client_reference
+        in: query
+        schema:
+          type: string
+          maxLength: 128
+      - name: include_body
+        in: query
+        description: Include the message body in report rows; false by default.
+        schema:
+          type: boolean
+          default: false
+      - name: cursor
+        in: query
+        schema:
+          type: string
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 1000
+          default: 100
+      - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          description: Detailed message report page.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageReportPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /reports/summary:
+    get:
+      tags:
+      - Reports
+      operationId: getMessageReportSummary
+      summary: Get daily, weekly, monthly or custom-period summary
+      x-required-scopes:
+      - reports:read
+      parameters:
+      - name: from
+        in: query
+        required: true
+        schema:
+          type: string
+          format: date-time
+      - name: to
+        in: query
+        required: true
+        schema:
+          type: string
+          format: date-time
+      - name: granularity
+        in: query
+        required: true
+        schema:
+          type: string
+          enum:
+          - day
+          - week
+          - month
+          - total
+      - name: provider_id
+        in: query
+        schema:
+          type: string
+      - name: message_type
+        in: query
+        schema:
+          $ref: '#/components/schemas/MessageType'
+      - name: sender_id
+        in: query
+        schema:
+          type: string
+      - name: status
+        in: query
+        schema:
+          $ref: '#/components/schemas/MessageState'
+      - name: client_reference
+        in: query
+        schema:
+          type: string
+          maxLength: 128
+      - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          description: Aggregated report.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageSummaryReport'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /inbound-messages:
+    get:
+      tags:
+      - Inbound
+      operationId: listInboundMessages
+      summary: List inbound SMS messages
+      description: Returns inbound SMS messages synchronized from the tenant's assigned provider service numbers.
+        Inbound webhook ingestion is not part of v1.
+      x-required-scopes:
+      - inbound:read
+      parameters:
+      - name: from
+        in: query
+        schema:
+          type: string
+          format: date-time
+      - name: to
+        in: query
+        schema:
+          type: string
+          format: date-time
+      - name: sender_id
+        in: query
+        schema:
+          type: string
+      - name: from_number
+        in: query
+        schema:
+          type: string
+      - name: cursor
+        in: query
+        schema:
+          type: string
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 1000
+          default: 100
+      - $ref: '#/components/parameters/RequestIdHeader'
+      responses:
+        '200':
+          description: Inbound SMS page.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InboundMessagePage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: Customer API key. Never send it in a query parameter or URL.
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Unique opaque key for this logical send request. Repeating the same key with the same canonical
+        payload returns the original acceptance result; reusing it with a different payload returns 409.
+      schema:
+        type: string
+        minLength: 16
+        maxLength: 128
+    RequestIdHeader:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: Optional caller correlation ID. Jazebeh also returns its own request ID.
+      schema:
+        type: string
+        maxLength: 128
+  headers:
+    XRequestId:
+      description: Jazebeh request correlation ID.
+      schema:
+        type: string
+    RetryAfter:
+      description: Seconds to wait before retrying.
+      schema:
+        type: integer
+        minimum: 1
+    XRateLimitLimit:
+      description: Effective request burst capacity across the enforced key and IP buckets.
+      schema:
+        type: integer
+        minimum: 1
+    XRateLimitRemaining:
+      description: Requests remaining in the most constrained bucket.
+      schema:
+        type: integer
+        minimum: 0
+  responses:
+    BadRequest:
+      description: Malformed request or invalid parameter.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Unauthorized:
+      description: Missing, invalid, expired or revoked API key.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    InsufficientBalance:
+      description: Available wallet balance cannot cover the full request reservation.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Forbidden:
+      description: API key lacks the required scope or sender assignment.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: Message not found within this tenant.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Conflict:
+      description: Idempotency key reused with a different payload or duplicate client message ID.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    PayloadTooLarge:
+      description: Request body exceeds configured maximum.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Unprocessable:
+      description: Semantically invalid request or unsupported provider capability.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    RateLimited:
+      description: Per-key or per-IP request rate limit exceeded.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+        X-RateLimit-Limit:
+          $ref: '#/components/headers/XRateLimitLimit'
+        X-RateLimit-Remaining:
+          $ref: '#/components/headers/XRateLimitRemaining'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Unavailable:
+      description: Safe acceptance or reading is unavailable, e.g. PostgreSQL unavailable or admission control closed.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    InternalError:
+      description: Unexpected internal error. Do not expose stack traces or secrets.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    FinanceDisabled:
+      description: Financial functionality is not implemented in the Go MVP (code FINANCE_DISABLED).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+  schemas:
+    MessageType:
+      type: string
+      enum:
+      - standard
+      - otp
+      - transactional
+      - commitment
+      - informational
+      - advertising
+      description: Provider-neutral message category. Candoo maps these to type 0–5.
+    MessageState:
+      type: string
+      enum:
+      - accepted
+      - queued
+      - submitting
+      - submission_unknown
+      - provider_accepted
+      - provider_rejected
+      - delivery_pending
+      - delivered
+      - failed
+      - blacklisted
+      - manual_review
+    VerificationState:
+      type: string
+      enum:
+      - provisional
+      - verified
+      - manual_review
+    FinancialState:
+      type: string
+      enum:
+      - reserved
+      - charged
+      - released
+      - refunded
+      - review
+      description: For Go MVP only, review is a compatibility marker meaning financial processing is disabled; it
+        is not an outstanding review or a charge. Other values are reserved for the full gateway.
+    DeliveryOptions:
+      type: object
+      additionalProperties: false
+      properties:
+        retry_count:
+          type: integer
+          minimum: 0
+          maximum: 10
+          description: Provider-side delivery retry count; not Jazebeh HTTP retry count.
+          default: 0
+        validity_period_seconds:
+          type: integer
+          minimum: 0
+          maximum: 172800
+          description: Message validity in seconds from acceptance. Expired unsubmitted messages are not sent;
+            zero/omitted uses the provider default without a gateway acceptance-time deadline.
+          default: 0
+    SendMessageRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - client_message_id
+      - sender_id
+      - recipient
+      - body
+      properties:
+        client_message_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        sender_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Jazebeh sender ID assigned to this tenant.
+        recipient:
+          type: string
+          pattern: ^(\+?98)9[0-9]{9}$
+          description: Iranian mobile number in 98 country-code form, with optional leading plus; Jazebeh normalizes
+            it for the provider.
+        body:
+          type: string
+          minLength: 1
+          maxLength: 900
+          description: UTF-8 SMS body; at most 900 Unicode code points and 3600 encoded bytes.
+        message_type:
+          allOf:
+          - $ref: '#/components/schemas/MessageType'
+          default: standard
+        client_reference:
+          type: string
+          maxLength: 128
+          minLength: 1
+        delivery_options:
+          $ref: '#/components/schemas/DeliveryOptions'
+    SendMessageBatchRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - messages
+      properties:
+        messages:
+          type: array
+          minItems: 1
+          maxItems: 1000
+          items:
+            $ref: '#/components/schemas/SendMessageRequest'
+    AcceptedMessage:
+      type: object
+      required:
+      - message_id
+      - client_message_id
+      - status
+      - status_url
+      properties:
+        message_id:
+          type: string
+          format: uuid
+        client_message_id:
+          type: string
+        status:
+          $ref: '#/components/schemas/MessageState'
+        status_url:
+          type: string
+          format: uri-reference
+    AcceptedMessageResponse:
+      type: object
+      required:
+      - request_id
+      - accepted_at
+      - message
+      properties:
+        request_id:
+          type: string
+        accepted_at:
+          type: string
+          format: date-time
+        message:
+          $ref: '#/components/schemas/AcceptedMessage'
+    AcceptedMessageBatchResponse:
+      type: object
+      required:
+      - request_id
+      - accepted_at
+      - accepted_count
+      - messages
+      properties:
+        request_id:
+          type: string
+        accepted_at:
+          type: string
+          format: date-time
+        accepted_count:
+          type: integer
+          minimum: 1
+        messages:
+          type: array
+          items:
+            $ref: '#/components/schemas/AcceptedMessage'
+    MessageDetail:
+      type: object
+      required:
+      - message_id
+      - client_message_id
+      - sender_id
+      - recipient
+      - status
+      - verification_state
+      - financial_state
+      - created_at
+      properties:
+        message_id:
+          type: string
+          format: uuid
+        client_message_id:
+          type: string
+        client_reference:
+          type:
+          - string
+          - 'null'
+        sender_id:
+          type: string
+        recipient:
+          type: string
+          description: Normalized recipient number, visible only to the owning tenant.
+        message_type:
+          $ref: '#/components/schemas/MessageType'
+        status:
+          $ref: '#/components/schemas/MessageState'
+        verification_state:
+          $ref: '#/components/schemas/VerificationState'
+        financial_state:
+          $ref: '#/components/schemas/FinancialState'
+        reserved_amount_toman:
+          type: integer
+          format: int64
+          description: Not computed in the Go MVP; omitted, not zero.
+        charged_amount_toman:
+          type: integer
+          format: int64
+          description: Not computed in the Go MVP; omitted, not zero.
+        refunded_amount_toman:
+          type: integer
+          format: int64
+          description: Not computed in the Go MVP; omitted, not zero.
+        created_at:
+          type: string
+          format: date-time
+        submitted_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        provider_accepted_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        last_status_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        delivered_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+    MessageLookupRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        message_ids:
+          type: array
+          maxItems: 1000
+          items:
+            type: string
+            format: uuid
+        client_message_ids:
+          type: array
+          maxItems: 1000
+          items:
+            type: string
+            maxLength: 128
+    MessageLookupResponse:
+      type: object
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/MessageDetail'
+    Sender:
+      type: object
+      required:
+      - sender_id
+      - channel
+      - label
+      - status
+      properties:
+        sender_id:
+          type: string
+        channel:
+          type: string
+          enum:
+          - sms
+        label:
+          type: string
+        status:
+          type: string
+          enum:
+          - active
+          - disabled
+    SenderList:
+      type: object
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Sender'
+    WalletBalance:
+      type: object
+      required:
+      - currency
+      - available_amount_toman
+      - reserved_amount_toman
+      - total_amount_toman
+      properties:
+        currency:
+          type: string
+          const: TOMAN
+        available_amount_toman:
+          type: integer
+          format: int64
+        reserved_amount_toman:
+          type: integer
+          format: int64
+        total_amount_toman:
+          type: integer
+          format: int64
+        as_of:
+          type: string
+          format: date-time
+    LedgerEntry:
+      type: object
+      required:
+      - entry_id
+      - journal_id
+      - operation
+      - amount_toman
+      - currency
+      - created_at
+      properties:
+        entry_id:
+          type: string
+          format: uuid
+        journal_id:
+          type: string
+          format: uuid
+        operation:
+          type: string
+        amount_toman:
+          type: integer
+          format: int64
+        currency:
+          type: string
+          const: TOMAN
+        reference:
+          type:
+          - string
+          - 'null'
+        created_at:
+          type: string
+          format: date-time
+    LedgerPage:
+      type: object
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/LedgerEntry'
+        next_cursor:
+          type:
+          - string
+          - 'null'
+    MessageReportItem:
+      type: object
+      required:
+      - message_id
+      - created_at
+      - sender_id
+      - recipient
+      - message_type
+      - status
+      - financial_state
+      properties:
+        message_id:
+          type: string
+          format: uuid
+        client_message_id:
+          type: string
+        client_reference:
+          type:
+          - string
+          - 'null'
+        created_at:
+          type: string
+          format: date-time
+        sender_id:
+          type: string
+        recipient:
+          type: string
+          description: Normalized recipient number, visible only to the owning tenant.
+        body:
+          type: string
+          description: Present only when include_body=true.
+        message_type:
+          $ref: '#/components/schemas/MessageType'
+        status:
+          $ref: '#/components/schemas/MessageState'
+        financial_state:
+          $ref: '#/components/schemas/FinancialState'
+        reserved_amount_toman:
+          type: integer
+          format: int64
+          description: Not computed in the Go MVP; omitted, not zero.
+        charged_amount_toman:
+          type: integer
+          format: int64
+          description: Not computed in the Go MVP; omitted, not zero.
+        refunded_amount_toman:
+          type: integer
+          format: int64
+          description: Not computed in the Go MVP; omitted, not zero.
+        provider_id:
+          type:
+          - string
+          - 'null'
+    MessageReportPage:
+      type: object
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/MessageReportItem'
+        next_cursor:
+          type:
+          - string
+          - 'null'
+    SummaryBucket:
+      type: object
+      required:
+      - period_start
+      - total_messages
+      properties:
+        period_start:
+          type: string
+          format: date-time
+        total_messages:
+          type: integer
+          format: int64
+        delivered:
+          type: integer
+          format: int64
+        failed:
+          type: integer
+          format: int64
+        blacklisted:
+          type: integer
+          format: int64
+        rejected:
+          type: integer
+          format: int64
+        pending:
+          type: integer
+          format: int64
+        charged_amount_toman:
+          type: integer
+          format: int64
+          description: Not computed in the Go MVP; omitted, not zero.
+        refunded_amount_toman:
+          type: integer
+          format: int64
+          description: Not computed in the Go MVP; omitted, not zero.
+    MessageSummaryReport:
+      type: object
+      required:
+      - granularity
+      - currency
+      - buckets
+      properties:
+        granularity:
+          type: string
+          enum:
+          - day
+          - week
+          - month
+          - total
+        currency:
+          type: string
+          const: TOMAN
+          description: Compatibility field only in the Go MVP; no amounts are calculated.
+        buckets:
+          type: array
+          items:
+            $ref: '#/components/schemas/SummaryBucket'
+    InboundMessage:
+      type: object
+      required:
+      - inbound_message_id
+      - sender_id
+      - from_number
+      - message
+      - received_at
+      properties:
+        inbound_message_id:
+          type: string
+          format: uuid
+        sender_id:
+          type: string
+        from_number:
+          type: string
+          description: Inbound sender number, visible only to the owning tenant.
+        message:
+          type: string
+        received_at:
+          type: string
+          format: date-time
+    InboundMessagePage:
+      type: object
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/InboundMessage'
+        next_cursor:
+          type:
+          - string
+          - 'null'
+    Problem:
+      type: object
+      required:
+      - type
+      - title
+      - status
+      - code
+      - request_id
+      properties:
+        type:
+          type: string
+          format: uri-reference
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        instance:
+          type: string
+          format: uri-reference
+        code:
+          type: string
+        request_id:
+          type: string
+        errors:
+          type: array
+          items:
+            type: object
+            properties:
+              field:
+                type: string
+              code:
+                type: string
+              message:
+                type: string
+x-mvp-profile:
+  finance_enabled: false
+  financial_state_placeholder: review
+  account_endpoints_status: 501
+  archive_enabled: false
