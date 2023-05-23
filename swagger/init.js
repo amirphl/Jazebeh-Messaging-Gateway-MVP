@@ -1,0 +1,1 @@
+window.onload = () => { if (typeof SwaggerUIBundle === 'function') { SwaggerUIBundle({url:'/openapi.yaml',dom_id:'#swagger-ui',persistAuthorization:false,validatorUrl:null,deepLinking:true}); } else { document.getElementById('swagger-ui').innerHTML = '<p>Swagger assets are installed during the Docker build. <a href="/openapi.yaml">Download OpenAPI YAML</a>.</p>'; } };
