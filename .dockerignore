@@ -1,0 +1,6 @@
+.git
+.env*
+*.dump
+*.zip
+coverage.out
+jazebeh
