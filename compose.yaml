@@ -1,0 +1,66 @@
+services:
+  db:
+    image: postgres:18.7-alpine3.25@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+    env_file: .env.db
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./deploy/01-app-role.sql:/docker-entrypoint-initdb.d/01-app-role.sql:ro
+    command:
+      - postgres
+      - -c
+      - shared_buffers=2GB
+      - -c
+      - effective_cache_size=5GB
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=128MB
+      - -c
+      - max_connections=80
+      - -c
+      - max_wal_size=4GB
+      - -c
+      - synchronous_commit=on
+      - -c
+      - fsync=on
+      - -c
+      - full_page_writes=on
+    mem_limit: 8g
+    shm_size: 512m
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [backend]
+  app:
+    build:
+      context: .
+      network: host
+    env_file: .env.app
+    ports: ['127.0.0.1:8080:8080']
+    depends_on:
+      db: {condition: service_healthy}
+    mem_limit: 2g
+    restart: unless-stopped
+    stop_grace_period: 45s
+    init: true
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [backend, egress]
+    healthcheck:
+      test: [CMD, /app/jazebeh, healthcheck]
+      interval: 15s
+      timeout: 4s
+      retries: 5
+    logging:
+      driver: json-file
+      options: {max-size: '20m', max-file: '3'}
+networks:
+  backend: {internal: true}
+  egress: {}
+volumes:
+  pgdata:
