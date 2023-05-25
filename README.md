@@ -1,0 +1,289 @@
+# Jazebeh Messaging Gateway — Go MVP
+
+A small multi-customer SMS gateway for Candoo with one Go process, PostgreSQL as the database and durable queue, and two running Docker Compose services. The existing Nginx remains under your control; there is no replacement reverse proxy or web frontend. This is source code, not a prebuilt image. Read [verification and release gates](docs/VERIFICATION.md) before enabling real sending.
+
+```text
+Customers -- HTTPS / X-API-Key --> your existing Nginx
+                                      |
+                       127.0.0.1:8080 (host)
+                                      |
+                   +------------------+------------------+
+                   | Docker Compose                      |
+                   | Go / Fiber v3 <--> PostgreSQL 18    |
+                   | API + workers       durable queue   |
+                   +----------|--------------------------+
+                              | HTTPS (Candoo API)
+```
+
+## 1. Start locally or on your server
+
+Requirements: Docker Engine with Docker Compose v2, OpenSSL, adequate SSD space, internet access for initial image/module downloads. For native development: Go 1.27, PostgreSQL, Python 3 and the development dependencies in `scripts/requirements-dev.txt`.
+
+```sh
+./scripts/init-env.sh
+docker compose up -d --build
+docker compose ps
+docker compose logs -f app
+```
+
+`init-env.sh` creates two mode-600 secret files without overwriting existing ones. PostgreSQL initializes a separate, non-superuser `jazebeh_app` database owner and a bootstrap/backup administrator. The app applies numbered embedded SQL migrations under a PostgreSQL advisory lock at startup. The database is on a named volume and has no published host port. App port 8080 is published only on host loopback. `docker compose down` preserves the data volume; **never run `docker compose down -v` on production data**. The first dependency-enabled build downloads modules and builds the pinned Swagger assets; see `docs/VERIFICATION.md` for checksums and verification limitations.
+
+```sh
+curl -fsS http://127.0.0.1:8080/health
+curl -fsS http://127.0.0.1:8080/openapi.yaml
+```
+
+Swagger UI: `http://127.0.0.1:8080/docs/` or `https://api.jazebeh.ir/docs/` after your Nginx is configured. The runtime binary embeds the API contract and (when built by the Dockerfile) the Swagger assets. The two containers use separate backend/egress networks; provider traffic is outbound HTTPS. Do not expose PostgreSQL or the app's upstream port directly to the internet. Nginx should terminate TLS, set a suitable upstream timeout, support the 8 MiB request body limit, and overwrite `X-Real-IP` with a trusted client address rather than forwarding arbitrary input. Set `TRUSTED_PROXY_CIDRS` to the actual Nginx-to-app peer address/CIDR observed from Docker (not an arbitrary public network). Leave it empty to rate-limit by socket peer until configured. No Nginx configuration is changed by this project.
+
+## 2. Create customers, keys and approved senders
+
+The local admin CLI uses the same binary and database; no public admin routes. Customer IDs are UUIDs; sender IDs are opaque stable strings. The CLI outputs IDs to stdout, and only `key-issue` displays the new plaintext key (once). Never put the key into a URL or commit it to source control.
+
+```sh
+# Capture the UUID, then issue a scoped credential.
+CUSTOMER=$(docker compose exec -T app /app/jazebeh admin customer-create --name 'Customer A')
+docker compose exec -T app /app/jazebeh admin key-issue --customer "$CUSTOMER"
+
+# Replace this illustrative sender number with a real Candoo-approved number.
+SENDER=$(docker compose exec -T app /app/jazebeh admin sender-create \
+  --number 982142750000 --label 'Service line')
+docker compose exec -T app /app/jazebeh admin sender-assign \
+  --customer "$CUSTOMER" --sender "$SENDER" --inbound
+```
+
+By default a key has all six documented scopes. To issue a send-only credential, use `--scopes messages:send`; use `--expires 2027-01-01T00:00:00Z` (or any future RFC3339 timestamp) for optional expiration. Multiple customers and multiple keys per customer are supported. Repeat the commands for the next customer, with their own sender assignments. The database enforces at most one inbound owner per service number; shared outbound senders are allowed. The `--inbound` flag assigns inbound ownership from now. For first-time assignment only, use `--inbound-since` with an explicitly verified historical ownership timestamp if you need to import historical inbound messages; otherwise older messages are quarantined. Do not use this flag to disclose another customer's old messages.
+
+Other CLI commands (all after `docker compose exec -T app /app/jazebeh admin`):
+
+| Command | Arguments / behavior |
+|---|---|
+| `customer-list` | List customers |
+| `customer-disable`, `customer-enable` | `--customer UUID` |
+| `key-list` | `--customer UUID`; no plaintext keys |
+| `key-revoke` | `--key KEY_UUID`; blocks subsequent authentication |
+| `sender-list` | List configured sender numbers |
+| `sender-assignments` | `--customer UUID` |
+| `sender-unassign` | `--customer UUID --sender ID`; disables new outbound acceptance, does not reassign inbound ownership |
+| `sender-disable`, `sender-enable` | `--sender ID` |
+| `unknown-list` | List unresolved/manual-review message IDs and provider correlation IDs |
+| `status-recheck` | `--message UUID`; schedules status lookup, never resends |
+| `provider-balance` | Operator-only Candoo account balance lookup (not customer wallet) |
+
+Administrative mutations are recorded in the database audit table. Disabling a customer/key/sender blocks new acceptance and access as applicable; already committed outbound work remains queued. Use `CANDOO_SEND_ENABLED=false` and restart the app to stop initiating new provider submissions. Do not delete accepted rows to cancel a send. No automatic transfer of historical inbound ownership is implemented.
+
+## 3. Customer API example
+
+Set your issued API key in a shell variable without committing it. `read -rs` works in Bash; use your shell's equivalent secure prompt.
+
+```bash
+read -rs -p 'Customer API key: ' API_KEY; echo
+BASE=http://127.0.0.1:8080/v1
+
+curl -sS -X POST "$BASE/messages" \
+  -H "X-API-Key: $API_KEY" \
+  -H 'Idempotency-Key: demo-send-00000001' \
+  -H 'Content-Type: application/json' \
+  -d "{\"client_message_id\":\"demo-1\",\"sender_id\":\"$SENDER\",\"recipient\":\"989121234567\",\"body\":\"Local test only\",\"message_type\":\"informational\"}"
+```
+
+This returns HTTP 202 after the PostgreSQL transaction commits. The initial configuration leaves provider submission disabled: test messages are accepted into the persistent queue, not sent. Use a disposable development database when experimenting. Do not enable real sending on a database with synthetic test messages pending. Retries with the same idempotency key and equivalent request return the original result. A reused key with a different payload returns 409. The customer should store the returned UUID and use `GET /v1/messages/{message_id}`. See `openapi-mvp.yaml` for all request and response schemas, error codes, scopes and examples.
+
+| Method | Path (relative to `/v1`) | Scope |
+|---|---|---|
+| POST | `/messages` | messages:send |
+| POST | `/messages/batch` | messages:send |
+| GET | `/messages/{message_id}` | messages:read |
+| POST | `/messages/lookup` | messages:read |
+| GET | `/senders` | senders:read |
+| GET | `/reports/messages` | reports:read |
+| GET | `/reports/summary` | reports:read |
+| GET | `/inbound-messages` | inbound:read |
+| GET | `/account/balance` | account:read (501) |
+| GET | `/account/ledger` | account:read (501) |
+
+For report calls, use required `from` and `to` RFC3339 timestamps; for summary also provide `granularity=day|week|month|total`. For example:
+
+```bash
+curl -sS -G "$BASE/reports/summary" -H "X-API-Key: $API_KEY" \
+  --data-urlencode 'from=2026-01-01T00:00:00Z' \
+  --data-urlencode 'to=2027-01-01T00:00:00Z' \
+  --data-urlencode 'granularity=total'
+```
+
+Use a current date range when testing actual data. For pagination, pass `next_cursor` unchanged, preserving filters. `include_body=true` includes body text only on the owning tenant's authorized report. The API never exposes Candoo's API key or another tenant's messages. Financial fields follow the documented MVP compatibility profile: no money is computed, required `financial_state=review` only, wallet/ledger endpoints return 501. See [contract notes](docs/CONTRACT.md).
+
+### fish shell local canary
+
+Fish uses `set NAME (command)` instead of `NAME=$(command)`, and `"$TEST_ID-idempotency"` instead of `"${TEST_ID}-idempotency"`. Do not echo the resulting API key. If a key is exposed, revoke it with `key-revoke` and issue a replacement.
+
+```fish
+set CUSTOMER (docker compose exec -T app /app/jazebeh admin customer-create --name 'Local test')
+set KEY_OUTPUT (docker compose exec -T app /app/jazebeh admin key-issue --customer "$CUSTOMER" --scopes messages:send,messages:read,senders:read,reports:read)
+set KEY_ID (printf '%s\n' $KEY_OUTPUT | sed -n 's/^key_id=//p')
+set CUSTOMER_API_KEY (printf '%s\n' $KEY_OUTPUT | sed -n 's/^api_key=//p')
+set -e KEY_OUTPUT
+
+# Replace this with the approved Candoo service number.
+set SENDER (docker compose exec -T app /app/jazebeh admin sender-create --number 982142750000 --label 'Local test sender')
+docker compose exec -T app /app/jazebeh admin sender-assign --customer "$CUSTOMER" --sender "$SENDER"
+
+set BASE 'http://127.0.0.1:8080/v1'
+set RECIPIENT '989121234567' # Replace with a phone you control.
+set TEST_ID "preflight-"(date -u +%Y%m%dT%H%M%SZ)
+set IDEMPOTENCY_KEY "$TEST_ID-idempotency"
+
+curl -fsS "$BASE/senders" -H "X-API-Key: $CUSTOMER_API_KEY" | python3 -m json.tool
+
+function submit_canary
+  curl -fsS -X POST "$BASE/messages" \
+    -H "X-API-Key: $CUSTOMER_API_KEY" \
+    -H "Idempotency-Key: $IDEMPOTENCY_KEY" \
+    -H 'Content-Type: application/json' \
+    --data-binary "{\"client_message_id\":\"$TEST_ID\",\"sender_id\":\"$SENDER\",\"recipient\":\"$RECIPIENT\",\"body\":\"Jazebeh local pre-production test\",\"message_type\":\"informational\",\"delivery_options\":{\"retry_count\":0,\"validity_period_seconds\":3600}}"
+end
+
+# With sending enabled, this submits one real SMS. With sending disabled, it only queues.
+set RESPONSE (submit_canary)
+printf '%s\n' "$RESPONSE" | python3 -m json.tool
+set MESSAGE_ID (printf '%s\n' "$RESPONSE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["message"]["message_id"])')
+
+for i in (seq 1 24)
+  set DETAIL (curl -fsS "$BASE/messages/$MESSAGE_ID" -H "X-API-Key: $CUSTOMER_API_KEY")
+  set STATE (printf '%s\n' "$DETAIL" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')
+  set VERIFICATION (printf '%s\n' "$DETAIL" | python3 -c 'import json,sys; print(json.load(sys.stdin)["verification_state"])')
+  echo "$STATE ($VERIFICATION)"
+  if contains -- "$STATE" delivered failed blacklisted provider_rejected manual_review
+    break
+  end
+  sleep 5
+end
+
+# Replaying the identical request returns the original UUID without another provider submission.
+set REPLAY (submit_canary)
+set REPLAY_ID (printf '%s\n' "$REPLAY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["message"]["message_id"])')
+test "$REPLAY_ID" = "$MESSAGE_ID"; and echo 'Idempotent replay passed'
+
+set FROM (date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%SZ)
+set TO (date -u -d '+1 day' +%Y-%m-%dT%H:%M:%SZ)
+curl -fsS -G "$BASE/reports/summary" -H "X-API-Key: $CUSTOMER_API_KEY" \
+  --data-urlencode "from=$FROM" --data-urlencode "to=$TO" \
+  --data-urlencode 'granularity=total' | python3 -m json.tool
+
+# Inspect or recheck an ambiguous result; status-recheck never resends.
+docker compose exec -T app /app/jazebeh admin unknown-list
+docker compose exec -T app /app/jazebeh admin status-recheck --message "$MESSAGE_ID"
+```
+
+To stop new provider submissions, set `CANDOO_SEND_ENABLED=false` in `.env.app` and recreate the app as shown below. Keep `CANDOO_STATUS_ENABLED=true` to continue reconciliation.
+
+## 4. Enable Candoo safely
+
+The original provider document is `IT.WI.04.02`, supplied by the owner. The service uses `/api/v3.0.1/send`, active status by customerId (and messageId for the adapter), archived status by messageId/date, inbound messages and account balance. Each outbound provider message has a persistent numeric correlation ID. A separate configured Candoo account is strongly preferred; if other systems share the account, coordinate a non-overlapping `customerId` range. The `CANDOO_CORRELATION_START` setting applies only during the first migration; `0` chooses a large random initial range. Preserve the sequence on backup/restore and future migration.
+
+Before enabling provider traffic, edit `.env.app` securely and verify:
+
+- `CANDOO_BASE_URL`: the exact approved endpoint origin, HTTPS.
+- `CANDOO_API_KEY`: actual provider credential, never share with customers.
+- `CANDOO_MESSAGES_PER_SECOND` and `CANDOO_REQUESTS_PER_SECOND`: confirmed contracted send limits, both required and strictly positive when enabled. No guessed production values are supplied.
+- `CANDOO_STATUS_REQUESTS_PER_SECOND`, `CANDOO_INBOUND_REQUESTS_PER_SECOND`: confirmed separate limits before enabling the respective jobs; reserve headroom if Candoo imposes an overall cap.
+- `CANDOO_TIMEZONE`: confirmed archive/date and inbound timestamp timezone, proposed `Asia/Tehran` until verified.
+- `CANDOO_ARCHIVE_CUSTOMER_PATH`: exact confirmed archive-by-customerId path template containing `{date}`; leave empty if unconfirmed. Such ambiguous records remain available for manual review instead of guessing an endpoint.
+- `INBOUND_START_AT`: an explicit RFC3339 timestamp for the initial inbound sync. Start after verified ownership assignment, or establish historical ownership before import. The persisted checkpoint is not reset when the environment changes.
+
+Enable status and inbound as needed, and only after sandbox confirmation set `CANDOO_SEND_ENABLED=true`. Recreate the application container to pick up environment changes:
+
+```sh
+docker compose up -d --no-deps --force-recreate app
+```
+
+The provider rate limit is independent of ingress. Send batches are at most 100 and no larger than the configured messages-per-second cap. Each provider pacer waits one full rate window after process startup. Timeouts after possible transmission, partial/missing responses, unknown HTTP/provider errors and restarts in `submitting` become reconciliation jobs. The app only retries automatically when the transport indicates a safe pre-transmission failure, using bounded exponential backoff and jitter; a shared cooldown limits calls during provider errors and honors a valid provider `Retry-After`. It never uses `NOT FOUND` as permission to resend. Unsubmitted messages whose nonzero validity period has elapsed are marked for manual review and cannot be claimed for sending. No automatic provider failover. Provider semantics must still be verified with actual sandbox responses.
+
+## 5. Runtime and performance
+
+The design uses durable PostgreSQL commits, unique tenant/idempotency and client-message constraints, `pgxpool`, binary COPY for message and queue inserts in a single transaction, a batched SQL claim/attempt-recording operation, `FOR UPDATE SKIP LOCKED`, bounded worker goroutines, a reused HTTP client, short transactions, keyset report pagination and a report concurrency cap. Authentication hashes high-entropy keys with HMAC-SHA256 and the server pepper; rotate by issuing a new key and revoking the old one. Keep the pepper stable and back it up separately. No plaintext API keys or SMS body content is logged.
+
+Initial values for your 12 GB RAM / 24+ core server:
+
+| Resource | Default |
+|---|---:|
+| PostgreSQL container memory limit | 8 GiB |
+| Application memory limit | 2 GiB |
+| Host/Nginx/reserve | approximately 2 GiB |
+| PostgreSQL shared_buffers | 2 GiB |
+| PostgreSQL effective_cache_size | 5 GiB (planner hint) |
+| PostgreSQL max_connections | 80 |
+| pgxpool maximum/minimum | 40 / 8 |
+| Submit/status workers | 16 / 4 |
+| Concurrent large acceptance handlers / reports | 32 / 4 |
+| Fiber max concurrent connections | 64 (configurable) |
+| Customer / provider batch max | 1,000 / 100 |
+| Queue polling interval | 100 ms |
+| Verify-after window | 60 minutes (15–120 configurable) |
+| Go soft memory target | 1400 MiB |
+
+CPU is not hard-pinned. Raise concurrency or pool size only after measurement. At low traffic, the queue polling interval is the batching window; it is configurable. Provider-specific rate limits are in-memory and shared within the sole process, not per worker. Ingress IP/key limits are independent request-rate buckets; no quotas or finance. A DB advisory lock prevents two ordinary app instances from running their own provider send limiters on the same DB. No multi-instance support or HA is claimed. The initial throughput goal is 2,000 accepted messages/second for batches; no guarantee is claimed without real benchmarks.
+
+The queue high-water check is periodic, not a transactional hard quota; it can overshoot briefly by concurrent accepts. Set `MAX_PENDING_JOBS` and `MAX_DATABASE_BYTES` to keep safe headroom. Admission closure rejects new messages with 503 but permits idempotent replays. The physical disk/WAL budget remains an operator responsibility. Do not disable PostgreSQL `fsync`, `synchronous_commit` or full-page writes to improve benchmark scores.
+
+## 6. Development and verification
+
+```sh
+python3 -m pip install -r scripts/requirements-dev.txt
+# In a network-enabled Go 1.27 environment:
+go mod tidy
+make generate
+make verify
+```
+
+The generator produces actual Go wire DTOs and route/scope bindings from the exact OpenAPI YAML. No runtime Python or YAML library is required. Optional upstream Go SDK generation: `make sdk` (not required to build the service; generation needs the external pinned oapi-codegen module). Use `make check-contract` to validate regeneration and golden fixtures. `make offline-test` runs the dependency-free test subset with the installed compiler. `go test ./...` skips actual DB integration unless `TEST_DATABASE_URL` is explicitly supplied.
+
+For a Docker-only integration test, run `./scripts/test-in-docker.sh`. It builds the test target, starts a uniquely named disposable PostgreSQL container on an isolated network, runs the full Go tests against it, and removes only those temporary resources. It does not access the production Compose database.
+
+For a comprehensive local canary, use `scripts/test-local.sh` with a running, fully configured app and an approved Candoo sender. The script exits on the first error with step, line, command, and response details. It runs project verification, checks every public route, and sends exactly three real SMS messages (one single and one two-item batch), then checks delivery, idempotent replay, tenant isolation, scopes, reports, and pagination. Generated API keys are revoked on exit; database records are retained. Actual inbound synchronization still requires a separate SMS to the service number.
+
+```sh
+# Replace both numbers, and run only after confirming the recipient and three-message canary.
+env TEST_RECIPIENT=989121234567 \
+  TEST_SENDER_NUMBER=982142750000 \
+  CONFIRM_REAL_SMS=I_OWN_THE_RECIPIENT \
+  bash scripts/test-local.sh
+```
+
+The default app container is `jazebeh-host-test`; set `TEST_CONTAINER=jazebeh-go-mvp-app-1` for an ordinary Compose run. Set `RUN_PROJECT_TESTS=0` to repeat only the live canary without rerunning native and disposable integration tests. The script uses configured `HTTP_PROXY`/`HTTPS_PROXY` values, auto-detects `http://127.0.0.1:12334` when reachable, and uses host networking for Docker builds that need a loopback proxy. Local API requests always bypass proxies. Use `bash scripts/test-local.sh --help` for all inputs.
+
+For native integration, use an isolated disposable PostgreSQL database and set `TEST_DATABASE_URL` to a PostgreSQL URL whose role can create/drop a test schema. Do not point tests at production. The suite can run with your installed Go toolchain and a local test DB or with the Docker builder image attached to the Compose backend network; no additional running production services are required:
+
+```sh
+# On a development database only; supply real disposable credentials privately.
+export TEST_DATABASE_URL='postgres://test_user:test_password@127.0.0.1:5432/jazebeh_test?sslmode=disable'
+make integration
+```
+
+For a local mock provider, run `go run ./cmd/mock-candoo` (default loopback `18081`); use `ALLOW_INSECURE_PROVIDER_HTTP=true` and a reachable local test address. From inside Docker, localhost means the app container, not the host; arrange an explicitly local development network/host gateway or run the mock in a test container on that network. Configure the mock only for disposable test data. `go run ./cmd/loadtest -confirm-mock -sender "$SENDER" -batch 100 -workers 8 -duration 1m` uses a loopback gateway and `LOADTEST_API_KEY` from the environment. It records accepted messages/s, failed requests and p50/p95/p99 latency. It refuses to run without explicit mock/disabled-send confirmation and a loopback URL. Do not benchmark live Candoo. Test additional mixes and longer runs as described in `IMPLEMENTATION-SPEC.md` and `docs/VERIFICATION.md`.
+
+## 7. Backup and operations
+
+```sh
+./scripts/backup.sh
+./scripts/check-capacity.sh
+# Follow logs (structured JSON, no provider credentials):
+docker compose logs --tail 200 app
+```
+
+`backup.sh` produces a custom-format PostgreSQL dump plus SHA-256 checksum. Encrypt and copy it off-host together with separately protected `.env.app`/`.env.db` and configuration. Practice restoring to a **separate disposable database** with `pg_restore --exit-on-error --no-owner` under the appropriate database role; do not overwrite production to test restore. Ensure the provider correlation sequence and all idempotency/queue records survive. For upgrades, retain the named volume, take a backup, build the new image and recreate only the app. No blue-green deployment or staging stack is included. `docker compose stats` or `docker stats --no-stream` and PostgreSQL volume size checks are manual capacity tools; no monitoring services are installed.
+
+All message, attempt, status-history, inbound, idempotency and audit records are retained; completed queue entries alone are removed. Schedule disk checks and expand storage. Candoo's archived status endpoint is separate from application data archival (application archiving is deferred). Keep sending disabled or set `ADMISSION_CLOSED=true` if the safe database size is reached; never prune customer data without a verified archive plan.
+
+## 8. Source layout
+
+- `main.go`, `config.go`: startup, environment validation, Fiber, lifecycle.
+- `http.go`, `routes_gen.go`, `models_gen.go`: exact OpenAPI routes, authentication, rate limiting, wire types, Swagger.
+- `core.go`: validation, canonical hash, cryptographic IDs/keys/cursors, rate limiter.
+- `store.go`, `uuidpg.go`, `migrations/`: PostgreSQL transactions, migration framework, auth, durable acceptance.
+- `candoo.go`, `workers.go`, `status_logic.go`: provider adapter, batch submission, safe retries/reconciliation, status and inbound sync.
+- `reports.go`, `admin.go`: tenant-scoped query/report APIs and operator CLI.
+- `*_test.go`, `testdata/`, `scripts/`, `cmd/`: unit/mock/integration tests, fixtures, code generation, backup/capacity scripts, mock and load client.
+- `Dockerfile`, `compose.yaml`, `deploy/`, `.env.*.example`: two-service deployment.
+- `IMPLEMENTATION-SPEC.md`: original approved design baseline; the implementation-specific deviations and unverified gates in `docs/VERIFICATION.md` take precedence where they differ.
+
+The MVP intentionally omits Kafka, Redis, ORM/GORM, wallets, refunds, webhooks, WebSockets, messenger APIs, HA and monitoring infrastructure. It does not promise exactly-once provider delivery or measured production throughput. The source preserves the customer API contract and has a small provider interface for future changes. See [verification](docs/VERIFICATION.md) and [contract](docs/CONTRACT.md) for precise limitations.
