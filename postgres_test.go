@@ -278,12 +278,25 @@ func TestPostgresGateway(t *testing.T) {
 	if e != nil || len(statusJobs) != 3 {
 		t.Fatal("reconciliation claims", len(statusJobs), e)
 	}
+	claimToken := statusJobs[0].Token
+	for i := 0; i < 2; i++ {
+		if e = s.statusRecheck(ctx, statusJobs[0].ID); e != nil {
+			t.Fatal("idempotent status recheck", e)
+		}
+	}
+	var recheckToken string
+	if e = s.pool.QueryRow(ctx, `SELECT claim_token::text FROM message_jobs WHERE message_id=$1`, statusJobs[0].ID).Scan(&recheckToken); e != nil || recheckToken != claimToken {
+		t.Fatalf("active status lease was disrupted: %s %s %v", claimToken, recheckToken, e)
+	}
 	if e = s.finishStatus(ctx, statusJobs[0], Observation{Correlation: statusJobs[0].Correlation, MessageID: 987654, Code: 1, Status: "DELIVERED", Valid: true}); e != nil {
 		t.Fatal(e)
 	}
 	var firstDelivered, correctedDelivered time.Time
 	if e = s.pool.QueryRow(ctx, `SELECT delivered_at FROM messages WHERE id=$1`, statusJobs[0].ID).Scan(&firstDelivered); e != nil {
 		t.Fatal(e)
+	}
+	if e = s.statusRecheck(ctx, statusJobs[0].ID); e != nil {
+		t.Fatal("idle status recheck", e)
 	}
 	if _, e = s.pool.Exec(ctx, `UPDATE message_jobs SET due_at=now() WHERE message_id=$1`, statusJobs[0].ID); e != nil {
 		t.Fatal(e)
