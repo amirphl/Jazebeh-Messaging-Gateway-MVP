@@ -29,6 +29,31 @@ func (s *Store) mutation(ctx context.Context, op, id, sql string, args ...any) e
 	}
 	return tx.Commit(ctx)
 }
+func (s *Store) statusRecheck(ctx context.Context, id string) error {
+	tx, e := s.pool.Begin(ctx)
+	if e != nil {
+		return e
+	}
+	defer rollback(tx)
+	var eligible bool
+	if e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE id=$1 AND submitted_at IS NOT NULL AND status NOT IN ('accepted','queued','submitting'))`, id).Scan(&eligible); e != nil {
+		return e
+	}
+	if !eligible {
+		return problem(409, "STATUS_RECHECK_UNAVAILABLE", "Message is missing, unsubmitted, or currently submitting.")
+	}
+	if _, e = tx.Exec(ctx, `INSERT INTO message_jobs(message_id,kind,due_at) VALUES($1,'status',now()) ON CONFLICT(message_id) DO NOTHING`, id); e != nil {
+		return e
+	}
+	if _, e = tx.Exec(ctx, `UPDATE message_jobs SET due_at=now(),lease_until=NULL,claim_token=NULL WHERE message_id=$1 AND kind IN ('status','reconcile') AND (lease_until IS NULL OR lease_until<now())`, id); e != nil {
+		return e
+	}
+	if _, e = tx.Exec(ctx, `INSERT INTO admin_audit(operation,object_id) VALUES('status-recheck',$1)`, id); e != nil {
+		return e
+	}
+	return tx.Commit(ctx)
+}
+
 func (s *Store) list(ctx context.Context, sql string, args ...any) error {
 	rows, e := s.pool.Query(ctx, sql, args...)
 	if e != nil {
@@ -182,7 +207,7 @@ func admin(ctx context.Context, s *Store, c Config, args []string) error {
 		if !uuidRE.MatchString(*message) {
 			return errors.New("--message UUID required")
 		}
-		return s.mutation(ctx, cmd, *message, `INSERT INTO message_jobs(message_id,kind,due_at) SELECT id,'status',now() FROM messages WHERE id=$1 AND submitted_at IS NOT NULL AND status NOT IN ('accepted','queued','submitting') ON CONFLICT(message_id) DO UPDATE SET due_at=now(),lease_until=NULL,claim_token=NULL WHERE message_jobs.kind IN ('status','reconcile') AND (message_jobs.lease_until IS NULL OR message_jobs.lease_until<now())`, *message)
+		return s.statusRecheck(ctx, *message)
 	case "unknown-list":
 		return s.list(ctx, `SELECT id::text,customer_id::text,provider_customer_id,status,created_at,submitted_at FROM messages WHERE status IN ('submission_unknown','manual_review') OR verification_state='manual_review' ORDER BY created_at LIMIT 1000`)
 	case "provider-balance":
