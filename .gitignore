@@ -1,6 +1,8 @@
 .env.app
 .env.db
 *.dump
+*.dump.sha256
+backups/
 *.log
 jazebeh
 coverage.out
