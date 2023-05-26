@@ -28,6 +28,8 @@ docker compose logs -f app
 
 `init-env.sh` creates two mode-600 secret files without overwriting existing ones. PostgreSQL initializes a separate, non-superuser `jazebeh_app` database owner and a bootstrap/backup administrator. The app applies numbered embedded SQL migrations under a PostgreSQL advisory lock at startup. The database is on a named volume and has no published host port. App port 8080 is published only on host loopback. `docker compose down` preserves the data volume; **never run `docker compose down -v` on production data**. The first dependency-enabled build downloads modules and builds the pinned Swagger assets; see `docs/VERIFICATION.md` for checksums and verification limitations.
 
+To use a loopback HTTP proxy for the image build only, run `env HTTP_PROXY=http://127.0.0.1:12334 HTTPS_PROXY=http://127.0.0.1:12334 docker compose build`, then start with `docker compose up -d --no-build`. Compose passes these as build arguments only; they are not added to the app runtime environment.
+
 ```sh
 curl -fsS http://127.0.0.1:8080/health
 curl -fsS http://127.0.0.1:8080/openapi.yaml
@@ -66,7 +68,7 @@ Other CLI commands (all after `docker compose exec -T app /app/jazebeh admin`):
 | `sender-unassign` | `--customer UUID --sender ID`; disables new outbound acceptance, does not reassign inbound ownership |
 | `sender-disable`, `sender-enable` | `--sender ID` |
 | `unknown-list` | List unresolved/manual-review message IDs and provider correlation IDs |
-| `status-recheck` | `--message UUID`; schedules status lookup, never resends |
+| `status-recheck` | `--message UUID`; schedules status lookup, never resends; safe to retry, active checks continue unchanged |
 | `provider-balance` | Operator-only Candoo account balance lookup (not customer wallet) |
 
 Administrative mutations are recorded in the database audit table. Disabling a customer/key/sender blocks new acceptance and access as applicable; already committed outbound work remains queued. Use `CANDOO_SEND_ENABLED=false` and restart the app to stop initiating new provider submissions. Do not delete accepted rows to cancel a send. No automatic transfer of historical inbound ownership is implemented.
@@ -249,7 +251,9 @@ env TEST_RECIPIENT=989121234567 \
   bash scripts/test-local.sh
 ```
 
-The default app container is `jazebeh-host-test`; set `TEST_CONTAINER=jazebeh-go-mvp-app-1` for an ordinary Compose run. Set `RUN_PROJECT_TESTS=0` to repeat only the live canary without rerunning native and disposable integration tests. The script uses configured `HTTP_PROXY`/`HTTPS_PROXY` values, auto-detects `http://127.0.0.1:12334` when reachable, and uses host networking for Docker builds that need a loopback proxy. Local API requests always bypass proxies. Use `bash scripts/test-local.sh --help` for all inputs.
+The default app container is `jazebeh-host-test`; set `TEST_CONTAINER=jazebeh-go-mvp-app-1` for an ordinary Compose run. Set `RUN_PROJECT_TESTS=0` to repeat only the live canary without rerunning native and disposable integration tests. The script uses configured `HTTP_PROXY`/`HTTPS_PROXY` values, auto-detects `http://127.0.0.1:12334` when reachable, and uses host networking for Docker builds that need a loopback proxy. These values are passed only as Docker build arguments; app runtimes must use direct provider networking and disposable test runtimes explicitly clear proxy variables. Local API requests always bypass proxies. Use `bash scripts/test-local.sh --help` for all inputs.
+
+By default, the live canary succeeds when Candoo has accepted all three messages, even if some remain `delivery_pending` after the polling window. Set `REQUIRE_DELIVERED=1` to require handset delivery instead. Increase `POLL_ATTEMPTS` for a longer delivery window. A rerun creates three new messages; check pending records before repeating a real canary.
 
 For native integration, use an isolated disposable PostgreSQL database and set `TEST_DATABASE_URL` to a PostgreSQL URL whose role can create/drop a test schema. Do not point tests at production. The suite can run with your installed Go toolchain and a local test DB or with the Docker builder image attached to the Compose backend network; no additional running production services are required:
 
@@ -274,7 +278,32 @@ docker compose logs --tail 200 app
 
 All message, attempt, status-history, inbound, idempotency and audit records are retained; completed queue entries alone are removed. Schedule disk checks and expand storage. Candoo's archived status endpoint is separate from application data archival (application archiving is deferred). Keep sending disabled or set `ADMISSION_CLOSED=true` if the safe database size is reached; never prune customer data without a verified archive plan.
 
-## 8. Source layout
+## 8. Production deployment
+
+Use `/srv/Jazebeh-Messaging-Gateway-MVP` on the production host, or set `PROJECT_DIR` to the actual checkout. Initialize secrets once with `./scripts/init-env.sh`; it refuses to overwrite existing files. Keep `.env.app` and `.env.db` at mode 600. The deployment validator requires populated database secrets, application HMAC/cursor secrets, Candoo credentials, HTTPS provider origin, correlation start, nonzero database-size and queue limits, and the actual Nginx peer in `TRUSTED_PROXY_CIDRS`. Provider sending and inbound synchronization each require an additional explicit confirmation when enabled.
+
+Run the read-only preflight first:
+
+```sh
+cd /srv/Jazebeh-Messaging-Gateway-MVP
+bash scripts/deploy-production.sh --check
+```
+
+Then deploy with an explicit confirmation:
+
+```sh
+CONFIRM_PRODUCTION=DEPLOY_JAZEBEH bash scripts/deploy-production.sh
+# Add CONFIRM_LIVE_SEND=YES if CANDOO_SEND_ENABLED=true.
+# Add CONFIRM_INBOUND=YES if CANDOO_INBOUND_ENABLED=true.
+```
+
+The script is safe to retry. It uses the isolated Compose project `jazebeh-messaging-gateway-mvp`, checks memory/disk/port availability, builds with proxy values only as build arguments, starts only this project's database, creates a checksummed pre-migration backup when a database exists, applies migrations, and tests direct provider access before starting app workers. It never runs `compose down`, deletes volumes, edits Nginx, or touches other projects. A failed health check leaves the database and backup intact for diagnosis. Use the same project name for custom deployments by exporting `COMPOSE_PROJECT_NAME` before operational commands.
+
+`deploy/production.yaml` sets the 12 GiB-host application profile: pool 40/8, 16 submit workers, four status/report workers, 64 HTTP connections, provider batches of 100, and a 1400 MiB Go memory target. Compose retains the 8 GiB database and 2 GiB app limits. The default preflight requires 10 GiB available RAM and 5 GiB free disk. Provider rates remain environment-specific and must come from the Candoo contract.
+
+The app is published only at `http://127.0.0.1:8080`; configure the existing Nginx to proxy to that loopback upstream. No Nginx configuration is changed by the script. For an initial deployment, keep provider features disabled, then enable one real canary only after the direct provider and balance checks pass. Re-run the deployment script with the relevant confirmation after changing `.env.app`.
+
+## 9. Source layout
 
 - `main.go`, `config.go`: startup, environment validation, Fiber, lifecycle.
 - `http.go`, `routes_gen.go`, `models_gen.go`: exact OpenAPI routes, authentication, rate limiting, wire types, Swagger.
