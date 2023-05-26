@@ -27,7 +27,13 @@ type result struct {
 func main() {
 	addr := flag.String("listen", "127.0.0.1:18081", "local test address")
 	delay := flag.Duration("delay", 10*time.Millisecond, "simulated provider latency")
+	providerStatus := flag.Int("provider-status", 1, "status code returned by status endpoints")
 	flag.Parse()
+	statusNames := map[int]string{0: "ENQUEUED", 1: "DELIVERED", 2: "PENDING", 3: "FAILED", 4: "BLACKLISTED", 7: "REJECTED"}
+	statusName, ok := statusNames[*providerStatus]
+	if !ok {
+		log.Fatal("unsupported provider-status")
+	}
 	var mu sync.Mutex
 	byCustomer := map[int64]result{}
 	byID := map[int64]result{}
@@ -68,8 +74,8 @@ func main() {
 					x, ok = byID[id]
 				}
 				if ok {
-					x.Status = "DELIVERED"
-					x.Code = 1
+					x.Status = statusName
+					x.Code = *providerStatus
 					out = append(out, x)
 				} else if byMsg {
 					out = append(out, result{ID: id, Status: "NOT FOUND", Code: -1})
