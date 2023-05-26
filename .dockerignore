@@ -1,6 +1,8 @@
 .git
 .env*
 *.dump
+*.dump.sha256
+backups/
 *.zip
 coverage.out
 jazebeh
