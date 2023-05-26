@@ -1,0 +1,13 @@
+services:
+  app:
+    environment:
+      DB_POOL_MAX: "40"
+      DB_POOL_MIN: "8"
+      HTTP_CONCURRENCY: "64"
+      REPORT_CONCURRENCY: "4"
+      SUBMIT_WORKERS: "16"
+      STATUS_WORKERS: "4"
+      PROVIDER_BATCH_MAX: "100"
+      PROVIDER_STATUS_BATCH_MAX: "100"
+      PUBLIC_BATCH_MAX: "1000"
+      GOMEMLIMIT: 1400MiB
