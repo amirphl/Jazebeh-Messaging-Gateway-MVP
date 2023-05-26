@@ -15,8 +15,10 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 set -- --target build -t "$image" .
-if [ -n "${HTTP_PROXY:-}" ]; then set -- --build-arg "HTTP_PROXY=$HTTP_PROXY" "$@"; fi
-if [ -n "${HTTPS_PROXY:-}" ]; then set -- --build-arg "HTTPS_PROXY=$HTTPS_PROXY" "$@"; fi
+BUILD_HTTP_PROXY=${BUILD_HTTP_PROXY:-${HTTP_PROXY:-}}
+BUILD_HTTPS_PROXY=${BUILD_HTTPS_PROXY:-${HTTPS_PROXY:-}}
+if [ -n "$BUILD_HTTP_PROXY" ]; then set -- --build-arg "HTTP_PROXY=$BUILD_HTTP_PROXY" "$@"; fi
+if [ -n "$BUILD_HTTPS_PROXY" ]; then set -- --build-arg "HTTPS_PROXY=$BUILD_HTTPS_PROXY" "$@"; fi
 if [ -n "${DOCKER_BUILD_NETWORK:-}" ]; then set -- --network "$DOCKER_BUILD_NETWORK" "$@"; fi
 docker build "$@"
 docker network create --internal "$network" >/dev/null
@@ -32,4 +34,6 @@ done
 [ "$ready" = true ] || { echo 'Disposable PostgreSQL failed to start' >&2; exit 1; }
 TEST_DATABASE_URL="postgres://postgres:$POSTGRES_PASSWORD@db:5432/jazebeh_test?sslmode=disable"
 export TEST_DATABASE_URL
-docker run --rm --network "$network" -e TEST_DATABASE_URL --entrypoint go "$image" test -count=1 -v ./...
+docker run --rm --network "$network" -e TEST_DATABASE_URL \
+  -e HTTP_PROXY= -e HTTPS_PROXY= -e http_proxy= -e https_proxy= \
+  --entrypoint sh "$image" -c 'test -z "$HTTP_PROXY$HTTPS_PROXY$http_proxy$https_proxy" && exec go test -count=1 -v ./...'
