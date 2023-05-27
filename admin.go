@@ -9,6 +9,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func (s *Store) mutation(ctx context.Context, op, id, sql string, args ...any) error {
@@ -188,7 +190,12 @@ func admin(ctx context.Context, s *Store, c Config, args []string) error {
 			}
 			since = v
 		}
-		return s.mutation(ctx, cmd, *sender, `INSERT INTO customer_senders(customer_id,sender_id,inbound_enabled,valid_from) VALUES($1,$2,$3,$4) ON CONFLICT(customer_id,sender_id) DO UPDATE SET enabled=true,inbound_enabled=customer_senders.inbound_enabled OR EXCLUDED.inbound_enabled,valid_from=CASE WHEN NOT customer_senders.inbound_enabled AND EXCLUDED.inbound_enabled THEN EXCLUDED.valid_from ELSE customer_senders.valid_from END`, *customer, *sender, *inbound, since)
+		err := s.mutation(ctx, cmd, *sender, `INSERT INTO customer_senders(customer_id,sender_id,inbound_enabled,valid_from) VALUES($1,$2,$3,$4) ON CONFLICT(customer_id,sender_id) DO UPDATE SET enabled=true,inbound_enabled=customer_senders.inbound_enabled OR EXCLUDED.inbound_enabled,valid_from=CASE WHEN NOT customer_senders.inbound_enabled AND EXCLUDED.inbound_enabled THEN EXCLUDED.valid_from ELSE customer_senders.valid_from END`, *customer, *sender, *inbound, since)
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "one_sender_owner" {
+			return problem(409, "SENDER_ALREADY_ASSIGNED", "Another customer owns this sender.")
+		}
+		return err
 	case "sender-unassign":
 		if e := needCustomer(); e != nil {
 			return e
