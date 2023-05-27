@@ -61,7 +61,7 @@ paths:
                   message_type: otp
                   client_reference: order-2026-000001
                   delivery_options:
-                    retry_count: 2
+                    retry_count: 0
                     validity_period_seconds: 3600
       responses:
         '202':
