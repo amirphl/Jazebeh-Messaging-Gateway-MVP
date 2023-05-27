@@ -456,12 +456,23 @@ func (w *Workers) statusLoop(ctx context.Context) {
 			pctx, cancel := context.WithTimeout(ctx, w.cfg.Lease/3)
 			e := w.status.wait(pctx, 1)
 			cancel()
-			var observations map[int64]Observation
-			if e == nil {
-				observations, e = w.provider.Lookup(ctx, g.q)
-			}
 			if e != nil {
-				extendCooldown(&w.statusCooldownUntil, retryAfter(e))
+				c, cancel := persistCtx()
+				delay := max(time.Second, time.Until(time.Unix(0, w.statusCooldownUntil.Load())))
+				for _, j := range g.jobs {
+					if err := w.store.release(c, j, delay, "STATUS_DEFERRED"); err != nil {
+						slog.Warn("status claim release failed", "message_id", j.ID)
+					}
+				}
+				cancel()
+				continue
+			}
+			var observations map[int64]Observation
+			observations, e = w.provider.Lookup(ctx, g.q)
+			if e != nil {
+				delay := retryAfter(e)
+				w.status.cooldown(delay)
+				extendCooldown(&w.statusCooldownUntil, delay)
 				slog.Warn("provider status lookup failed")
 			}
 			c, cancel := persistCtx()
