@@ -19,7 +19,7 @@ Optional environment:
 
 The live canary sends exactly three real SMS messages: one single message and
 one two-item batch. It creates fresh customers/keys, tests all public routes,
-and revokes generated keys on exit. Message and admin records are retained.
+and releases its outbound sender assignment and revokes generated keys on exit. Message and admin records are retained.
 EOF
 }
 
@@ -32,11 +32,15 @@ CURRENT_STEP="initialization"
 BODY=""
 HTTP_STATUS=""
 KEY_IDS=()
+SENDER_ASSIGNED=false
 
 cleanup() {
   local rc=$?
   set +e
   if [[ -n ${TEST_CONTAINER:-} ]]; then
+    if [[ $SENDER_ASSIGNED == true ]]; then
+      docker exec "$TEST_CONTAINER" /app/jazebeh admin sender-unassign --customer "$CUSTOMER" --sender "$SENDER" || rc=1
+    fi
     local id
     for id in "${KEY_IDS[@]}"; do
       docker exec "$TEST_CONTAINER" /app/jazebeh admin key-revoke --key "$id" >/dev/null 2>&1 || true
@@ -47,6 +51,7 @@ cleanup() {
   else
     printf '\nFAIL: local verification stopped at step: %s\n' "$CURRENT_STEP" >&2
   fi
+  exit "$rc"
 }
 trap cleanup EXIT
 
@@ -281,6 +286,7 @@ else
   fi
 fi
 admin sender-assign --customer "$CUSTOMER" --sender "$SENDER"
+SENDER_ASSIGNED=true
 
 step "List assigned senders" request GET /v1/senders 200 "$MAIN_KEY"
 json_assert 'Validate assigned sender' \
