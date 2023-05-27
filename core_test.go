@@ -128,6 +128,34 @@ func TestPacer(t *testing.T) {
 		t.Fatal("message rate exceeded")
 	}
 }
+func TestPacerHonorsSharedCooldown(t *testing.T) {
+	p := newPacer(10, 10)
+	p.readyAt = time.Now().Add(-time.Second)
+	p.cooldown(100 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := p.wait(ctx, 1); err == nil {
+		t.Fatal("permit granted during provider cooldown")
+	}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), time.Second)
+	defer cancel2()
+	if err := p.wait(ctx2, 1); err != nil {
+		t.Fatalf("permit not granted after cooldown: %v", err)
+	}
+}
+func TestPacerObservesCooldownWhileWaiting(t *testing.T) {
+	p := newPacer(10, 10)
+	p.readyAt = time.Now().Add(50 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- p.wait(ctx, 1) }()
+	time.Sleep(10 * time.Millisecond)
+	p.cooldown(200 * time.Millisecond)
+	if err := <-result; err == nil {
+		t.Fatal("waiting worker ignored a new provider cooldown")
+	}
+}
 func TestStatusTransitions(t *testing.T) {
 	now := time.Now()
 	j := Job{Status: "provider_accepted", Verification: "provisional", Created: now.Add(-30 * time.Minute)}
