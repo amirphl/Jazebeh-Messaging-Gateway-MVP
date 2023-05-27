@@ -165,8 +165,8 @@ set REPLAY (submit_canary)
 set REPLAY_ID (printf '%s\n' "$REPLAY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["message"]["message_id"])')
 test "$REPLAY_ID" = "$MESSAGE_ID"; and echo 'Idempotent replay passed'
 
-set FROM (date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%SZ)
-set TO (date -u -d '+1 day' +%Y-%m-%dT%H:%M:%SZ)
+set FROM (python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))')
+set TO (python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))')
 curl -fsS -G "$BASE/reports/summary" -H "X-API-Key: $CUSTOMER_API_KEY" \
   --data-urlencode "from=$FROM" --data-urlencode "to=$TO" \
   --data-urlencode 'granularity=total' | python3 -m json.tool
@@ -280,7 +280,7 @@ All message, attempt, status-history, inbound, idempotency and audit records are
 
 ## 8. Production deployment
 
-Use `/srv/Jazebeh-Messaging-Gateway-MVP` on the production host, or set `PROJECT_DIR` to the actual checkout. Initialize secrets once with `./scripts/init-env.sh`; it refuses to overwrite existing files. Keep `.env.app` and `.env.db` at mode 600. The deployment validator requires populated database secrets, application HMAC/cursor secrets, Candoo credentials, HTTPS provider origin, correlation start, nonzero database-size and queue limits, and the actual Nginx peer in `TRUSTED_PROXY_CIDRS`. Provider sending and inbound synchronization each require an additional explicit confirmation when enabled.
+On the Linux production host, use `/srv/Jazebeh-Messaging-Gateway-MVP` or set `PROJECT_DIR` to the checkout. Initialize secrets once with `./scripts/init-env.sh`; it refuses to overwrite existing files. Keep `.env.app` and `.env.db` at mode 600. Set a nonzero `MAX_DATABASE_BYTES` and a queue limit appropriate for the shared disk, including headroom for PostgreSQL WAL, backups, Docker images and other containers. Set Candoo credentials and confirmed rates before enabling provider jobs. Set `TRUSTED_PROXY_CIDRS` to the observed Nginx peer when available; an empty value rate-limits by socket peer. Provider sending and inbound synchronization each require an additional explicit confirmation when enabled.
 
 Run the read-only preflight first:
 
@@ -297,11 +297,17 @@ CONFIRM_PRODUCTION=DEPLOY_JAZEBEH bash scripts/deploy-production.sh
 # Add CONFIRM_INBOUND=YES if CANDOO_INBOUND_ENABLED=true.
 ```
 
-The script is safe to retry. It uses the isolated Compose project `jazebeh-messaging-gateway-mvp`, checks memory/disk/port availability, builds with proxy values only as build arguments, starts only this project's database, creates a checksummed pre-migration backup when a database exists, applies migrations, and tests direct provider access before starting app workers. It never runs `compose down`, deletes volumes, edits Nginx, or touches other projects. A failed health check leaves the database and backup intact for diagnosis. Use the same project name for custom deployments by exporting `COMPOSE_PROJECT_NAME` before operational commands.
+The script serializes deployments for the Compose project, checks memory, Docker and backup filesystem space, builds the image, and starts the database without recreating an existing container. It stops this project's app, takes a checksummed backup, applies migrations, checks the provider if enabled, and starts only this project's app. Expect an interruption during upgrades. A failure after the app stops can leave it stopped; inspect the reported step and backup before retrying. It never runs `compose down`, deletes volumes, edits Nginx, or intentionally changes other projects. `--check` does not run a deployment. Use the same project name for custom deployments by exporting `COMPOSE_PROJECT_NAME` before operational commands. Changing PostgreSQL configuration or image requires a separate planned database restart; this script deliberately does not recreate an existing database container.
 
-`deploy/production.yaml` sets the 12 GiB-host application profile: pool 40/8, 16 submit workers, four status/report workers, 64 HTTP connections, provider batches of 100, and a 1400 MiB Go memory target. Compose retains the 8 GiB database and 2 GiB app limits. The default preflight requires 10 GiB available RAM and 5 GiB free disk. Provider rates remain environment-specific and must come from the Candoo contract.
+`deploy/production.yaml` sets the application profile: pool 40/8, 16 submit workers, four status/report workers, 64 HTTP connections, provider batches of 100, and a 1400 MiB Go memory target. Compose limits PostgreSQL to 8 GiB and the app to 2 GiB; these are limits rather than reserved memory or CPU. The initial preflight requires 10 GiB available RAM; when this project's database is already running it requires 2 GiB available, because existing database usage is already reflected in that measurement. It requires 20 GiB free on each checked filesystem by default. These checks are snapshots, not guarantees against later disk or memory exhaustion; monitor host and container usage, retained backups, and PostgreSQL WAL. Provider rates must come from the Candoo contract.
 
-The app is published only at `http://127.0.0.1:8080`; configure the existing Nginx to proxy to that loopback upstream. No Nginx configuration is changed by the script. For an initial deployment, keep provider features disabled, then enable one real canary only after the direct provider and balance checks pass. Re-run the deployment script with the relevant confirmation after changing `.env.app`.
+The app is published only at `http://127.0.0.1:8080`; configure the existing Nginx to proxy to that loopback upstream. No Nginx configuration is changed by the script. For an initial deployment, keep provider features disabled and verify provider behavior in the sandbox before a real canary. Re-run the deployment script with the relevant confirmation after changing `.env.app`. A local backup is not disaster recovery: copy encrypted backups and separately protected secrets off-host, and test restoration on a separate database.
+
+### Production canary
+
+`python3 scripts/production-canary.py` checks health without sending. Run `python3 scripts/production-canary.py --send` interactively to send one billable message to each of two distinct phones you control, using an existing test customer and assigned sender. The key requires `messages:send`, `messages:read` and `senders:read`. The script checks health and sender assignment, requires a confirmation, checks idempotent replay, and polls the two statuses. Confirm receipt on the phones. A provider-reported delivery is not proof of capacity or an independent handset check.
+
+Each send run creates a mode-600 `canary-*.json` file in the current directory containing phone numbers, request payloads, idempotency keys and any accepted IDs, but not the API key. Protect and retain it for reconciliation. If a request fails or the process is interrupted, inspect that record and check the existing message using its ID or client message ID before attempting another send. A fresh run uses fresh identifiers and can send additional SMS messages. The canary does not load test, validate real inbound delivery or guarantee future availability.
 
 ## 9. Source layout
 
