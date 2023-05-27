@@ -82,6 +82,50 @@ func TestPostgresGateway(t *testing.T) {
 	if _, e = s.pool.Exec(ctx, `INSERT INTO customer_senders(customer_id,sender_id,inbound_enabled,valid_from) VALUES($1,'snd_test',true,now()-interval '1 day'),($2,'snd_b',true,now()-interval '1 day')`, a, b); e != nil {
 		t.Fatal(e)
 	}
+	t.Run("exclusive sender assignment", func(t *testing.T) {
+		const sender = "snd_exclusive"
+		if _, err := s.pool.Exec(ctx, `INSERT INTO senders(id,service_number,label) VALUES($1,'982142750002','Exclusive')`, sender); err != nil {
+			t.Fatal(err)
+		}
+		command := func(op, customer string, flags ...string) error {
+			args := []string{op, "--customer", customer, "--sender", sender}
+			return admin(ctx, s, c, append(args, flags...))
+		}
+		customers := []string{a, b}
+		var results [2]error
+		var wg sync.WaitGroup
+		for i, customer := range customers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				results[i] = command("sender-assign", customer)
+			}()
+		}
+		wg.Wait()
+		winner, loser := 0, 1
+		if results[0] != nil {
+			winner, loser = 1, 0
+		}
+		if results[winner] != nil || safeError(results[loser]) != "SENDER_ALREADY_ASSIGNED" {
+			t.Fatalf("concurrent claims: %v", results)
+		}
+		original, next := customers[winner], customers[loser]
+		if err := command("sender-assign", original); err != nil {
+			t.Fatal("repeat assignment", err)
+		}
+		if err := command("sender-unassign", original); err != nil {
+			t.Fatal(err)
+		}
+		if err := command("sender-assign", next, "--inbound"); err != nil {
+			t.Fatal("transfer after release", err)
+		}
+		if err := command("sender-unassign", next); err != nil {
+			t.Fatal(err)
+		}
+		if err := command("sender-assign", original); safeError(err) != "SENDER_ALREADY_ASSIGNED" {
+			t.Fatalf("inbound owner should prevent reactivation for another customer: %v", err)
+		}
+	})
 	worker := newWorkers(s, nil, c)
 	worker.healthy.Store(true)
 	api, e := newAPI(ctx, s, worker, c)
