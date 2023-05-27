@@ -359,10 +359,21 @@ type Pacer struct {
 	used          int
 	rate, reqRate int
 	readyAt       time.Time
+	cooldownUntil time.Time
 }
 
 func newPacer(rate, reqRate int) *Pacer {
 	return &Pacer{rate: rate, reqRate: reqRate, readyAt: time.Now().Add(time.Second)}
+}
+func (p *Pacer) cooldown(delay time.Duration) {
+	if delay <= 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if until := time.Now().Add(delay); until.After(p.cooldownUntil) {
+		p.cooldownUntil = until
+	}
 }
 func (p *Pacer) wait(ctx context.Context, n int) error {
 	if n <= 0 || n > p.rate || p.reqRate <= 0 {
@@ -375,7 +386,9 @@ func (p *Pacer) wait(ctx context.Context, n int) error {
 		p.mu.Lock()
 		now := time.Now()
 		wait := time.Second
-		if now.Before(p.readyAt) {
+		if now.Before(p.cooldownUntil) {
+			wait = p.cooldownUntil.Sub(now)
+		} else if now.Before(p.readyAt) {
 			wait = p.readyAt.Sub(now)
 		} else {
 			cut := 0
