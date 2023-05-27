@@ -53,7 +53,17 @@ docker compose exec -T app /app/jazebeh admin sender-assign \
   --customer "$CUSTOMER" --sender "$SENDER" --inbound
 ```
 
-By default a key has all six documented scopes. To issue a send-only credential, use `--scopes messages:send`; use `--expires 2027-01-01T00:00:00Z` (or any future RFC3339 timestamp) for optional expiration. Multiple customers and multiple keys per customer are supported. Repeat the commands for the next customer, with their own sender assignments. The database enforces at most one inbound owner per service number; shared outbound senders are allowed. The `--inbound` flag assigns inbound ownership from now. For first-time assignment only, use `--inbound-since` with an explicitly verified historical ownership timestamp if you need to import historical inbound messages; otherwise older messages are quarantined. Do not use this flag to disclose another customer's old messages.
+By default a key has all six documented scopes. To issue a send-only credential, use `--scopes messages:send`; use `--expires 2027-01-01T00:00:00Z` (or any future RFC3339 timestamp) for optional expiration. Multiple customers and multiple keys per customer are supported. Repeat the commands for the next customer, with their own sender assignments. Each service number can belong to one customer at a time across outbound and inbound use. To transfer an outbound-only sender, run `sender-unassign` for the current customer before assigning the next customer. An inbound-enabled sender stays reserved for its inbound owner after outbound access ends. The `--inbound` flag assigns inbound ownership from now. For first-time assignment only, use `--inbound-since` with an explicitly verified historical ownership timestamp if you need to import historical inbound messages; otherwise older messages are quarantined. Do not use this flag to disclose another customer's old messages.
+
+Before upgrading a database that allowed shared senders, use this query to identify conflicting owners. Resolve each conflict with the approved owner before migration. The migration stops if any conflicts remain.
+
+```sql
+SELECT sender_id, array_agg(customer_id ORDER BY customer_id) AS owners
+FROM customer_senders
+WHERE enabled OR inbound_enabled
+GROUP BY sender_id
+HAVING count(*) > 1;
+```
 
 Other CLI commands (all after `docker compose exec -T app /app/jazebeh admin`):
 
