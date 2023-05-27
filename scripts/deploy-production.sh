@@ -19,7 +19,7 @@ Optional environment:
   HTTPS_PROXY=http://127.0.0.1:12334
   BACKUP_DIR=/srv/Jazebeh-Messaging-Gateway-MVP/backups
   MIN_MEMORY_GIB=10
-  MIN_DISK_GIB=5
+  MIN_DISK_GIB=20
 
 The script uses only the named project, creates a backup before migration, and
 never runs compose down, deletes volumes, edits Nginx, or touches other projects.
@@ -58,14 +58,14 @@ PROJECT_DIR=${PROJECT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME:-jazebeh-messaging-gateway-mvp}
 BACKUP_DIR=${BACKUP_DIR:-$PROJECT_DIR/backups}
 MIN_MEMORY_GIB=${MIN_MEMORY_GIB:-10}
-MIN_DISK_GIB=${MIN_DISK_GIB:-5}
+MIN_DISK_GIB=${MIN_DISK_GIB:-20}
 [[ $COMPOSE_PROJECT_NAME =~ ^[a-z0-9][a-z0-9_-]+$ ]] || fail "Invalid COMPOSE_PROJECT_NAME"
 [[ $MIN_MEMORY_GIB =~ ^[1-9][0-9]*$ ]] || fail "MIN_MEMORY_GIB must be a positive integer"
 [[ $MIN_DISK_GIB =~ ^[1-9][0-9]*$ ]] || fail "MIN_DISK_GIB must be a positive integer"
 cd "$PROJECT_DIR"
 
 STEP="Check required tools and files"
-for command_name in docker python3 curl ss sha256sum stat df awk; do
+for command_name in docker python3 curl ss sha256sum stat df awk flock; do
   command -v "$command_name" >/dev/null 2>&1 || fail "Missing command: $command_name"
 done
 for path in compose.yaml deploy/production.yaml Dockerfile go.mod go.sum .env.app .env.db; do
@@ -137,9 +137,8 @@ try:
     app = load('.env.app')
     db = load('.env.db')
     require(app, 'APP_PORT', 'DATABASE_URL', 'API_KEY_PEPPER', 'CURSOR_SECRET',
-            'CANDOO_BASE_URL', 'CANDOO_API_KEY', 'CANDOO_TIMEZONE',
-            'CANDOO_CORRELATION_START', 'MAX_PENDING_JOBS', 'MAX_DATABASE_BYTES',
-            'TRUSTED_PROXY_CIDRS')
+            'CANDOO_BASE_URL', 'CANDOO_TIMEZONE',
+            'CANDOO_CORRELATION_START', 'MAX_PENDING_JOBS', 'MAX_DATABASE_BYTES')
     require(db, 'POSTGRES_DB', 'POSTGRES_USER', 'POSTGRES_PASSWORD', 'APP_DB_PASSWORD')
     if db['POSTGRES_USER'] == 'jazebeh_app':
         raise ValueError('POSTGRES_USER must be a separate bootstrap administrator')
@@ -149,7 +148,7 @@ try:
         value = app[key]
         if len(value) < 64 or len(value) % 2 or not re.fullmatch(r'[0-9a-fA-F]+', value):
             raise ValueError(f'{key} must be hex encoding of at least 32 bytes')
-    if any(marker in app['CANDOO_API_KEY'].upper() for marker in ('YOUR_', 'PASTE', 'CHANGE_ME')):
+    if any(marker in app.get('CANDOO_API_KEY', '').upper() for marker in ('YOUR_', 'PASTE', 'CHANGE_ME')):
         raise ValueError('CANDOO_API_KEY still contains a placeholder')
     url = urllib.parse.urlparse(app['CANDOO_BASE_URL'])
     if url.scheme != 'https' or not url.hostname or url.username or url.query or url.fragment or url.path not in ('', '/'):
@@ -157,10 +156,11 @@ try:
     if boolean(app, 'ALLOW_INSECURE_PROVIDER_HTTP'):
         raise ValueError('ALLOW_INSECURE_PROVIDER_HTTP must be false in production')
     for key in ('API_KEY_PEPPER', 'CURSOR_SECRET'):
-        if app[key] == app['CANDOO_API_KEY']:
+        if app[key] == app.get('CANDOO_API_KEY', ''):
             raise ValueError('Provider and application secrets must be different')
-    for cidr in app['TRUSTED_PROXY_CIDRS'].split(','):
-        ipaddress.ip_network(cidr.strip(), strict=False)
+    for cidr in app.get('TRUSTED_PROXY_CIDRS', '').split(','):
+        if cidr.strip():
+            ipaddress.ip_network(cidr.strip(), strict=False)
     zoneinfo.ZoneInfo(app['CANDOO_TIMEZONE'])
     positive(app, 'CANDOO_CORRELATION_START', allow_zero=True)
     positive(app, 'MAX_PENDING_JOBS')
@@ -168,6 +168,8 @@ try:
     send = boolean(app, 'CANDOO_SEND_ENABLED')
     status = boolean(app, 'CANDOO_STATUS_ENABLED')
     inbound = boolean(app, 'CANDOO_INBOUND_ENABLED')
+    if send or status or inbound:
+        require(app, 'CANDOO_API_KEY')
     if send and not status:
         raise ValueError('CANDOO_STATUS_ENABLED=true is required when sending is enabled')
     if send:
@@ -190,34 +192,47 @@ try:
         raise ValueError('DATABASE_URL password does not match APP_DB_PASSWORD')
     if database_url.path.lstrip('/') != db['POSTGRES_DB']:
         raise ValueError('DATABASE_URL database does not match POSTGRES_DB')
-    print('true' if send else 'false', 'true' if inbound else 'false', app['APP_PORT'])
+    print('true' if send else 'false', 'true' if status else 'false', 'true' if inbound else 'false', app['APP_PORT'])
 except (ValueError, KeyError, zoneinfo.ZoneInfoNotFoundError) as error:
     sys.exit(f'Environment validation failed: {error}')
 PY
 )
-read -r SEND_ENABLED INBOUND_ENABLED APP_PORT <<<"$ENV_SUMMARY"
+read -r SEND_ENABLED STATUS_ENABLED INBOUND_ENABLED APP_PORT <<<"$ENV_SUMMARY"
 
 COMPOSE=(docker compose --project-name "$COMPOSE_PROJECT_NAME" -f compose.yaml -f deploy/production.yaml)
 "${COMPOSE[@]}" config --quiet
 
 STEP="Check memory, disk, and loopback port"
 memory_kb=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
-((memory_kb >= MIN_MEMORY_GIB * 1024 * 1024)) || \
-  fail "Less than ${MIN_MEMORY_GIB} GiB is available; other instances must retain their memory"
-disk_kb=$(df -Pk "$PROJECT_DIR" | awk 'NR == 2 {print $4}')
-((disk_kb >= MIN_DISK_GIB * 1024 * 1024)) || fail "Less than ${MIN_DISK_GIB} GiB is free for backups and the database"
+docker_root=$(docker info --format '{{.DockerRootDir}}')
+[[ -d $docker_root ]] || fail "Docker storage is not accessible on this host; use a local Docker daemon"
+backup_parent=$BACKUP_DIR
+while [[ ! -d $backup_parent && $backup_parent != / ]]; do backup_parent=$(dirname "$backup_parent"); done
+for storage_path in "$docker_root" "$backup_parent"; do
+  disk_kb=$(df -Pk "$storage_path" | awk 'NR == 2 {print $4}')
+  ((disk_kb >= MIN_DISK_GIB * 1024 * 1024)) || fail "Less than ${MIN_DISK_GIB} GiB is free at $storage_path"
+  printf 'Storage preflight: path=%s available_kib=%s\n' "$storage_path" "$disk_kb"
+done
 own_app=$("${COMPOSE[@]}" ps -a -q app 2>/dev/null || true)
+own_db=$("${COMPOSE[@]}" ps -a -q db 2>/dev/null || true)
+required_memory_gib=$MIN_MEMORY_GIB
+if [[ -n $own_db ]] && [[ $(docker inspect -f '{{.State.Running}}' "$own_db" 2>/dev/null) == true ]]; then
+  # Existing database memory is already charged against MemAvailable on retries.
+  required_memory_gib=2
+fi
+((memory_kb >= required_memory_gib * 1024 * 1024)) || fail "Less than ${required_memory_gib} GiB is currently available"
 own_app_running=false
 if [[ -n $own_app ]] && [[ $(docker inspect -f '{{.State.Running}}' "$own_app" 2>/dev/null) == true ]]; then
   own_app_running=true
 fi
+
 if [[ $own_app_running != true ]] && [[ -n $(ss -ltnH "( sport = :$APP_PORT )") ]]; then
   fail "TCP port $APP_PORT is already in use by another process; no containers were changed"
 fi
 
 if ((CHECK_ONLY)); then
-  printf 'PREFLIGHT PASS: project=%s port=%s memory_available_kib=%s disk_available_kib=%s send=%s inbound=%s\n' \
-    "$COMPOSE_PROJECT_NAME" "$APP_PORT" "$memory_kb" "$disk_kb" "$SEND_ENABLED" "$INBOUND_ENABLED"
+  printf 'PREFLIGHT PASS: project=%s port=%s memory_available_kib=%s send=%s inbound=%s\n' \
+    "$COMPOSE_PROJECT_NAME" "$APP_PORT" "$memory_kb" "$SEND_ENABLED" "$INBOUND_ENABLED"
   printf 'No image, container, database, backup, or Nginx changes were made.\n'
   exit 0
 fi
@@ -229,6 +244,15 @@ if [[ $SEND_ENABLED == true ]]; then
 fi
 if [[ $INBOUND_ENABLED == true ]]; then
   [[ ${CONFIRM_INBOUND:-} == YES ]] || fail "Inbound is enabled; set CONFIRM_INBOUND=YES"
+fi
+
+# Serialize deploys for this project, then refresh the app state after locking.
+exec 9>"/tmp/jazebeh-deploy-${COMPOSE_PROJECT_NAME}.lock"
+flock -n 9 || fail "Another deployment for this project is running"
+own_app=$("${COMPOSE[@]}" ps -a -q app 2>/dev/null || true)
+own_app_running=false
+if [[ -n $own_app ]] && [[ $(docker inspect -f '{{.State.Running}}' "$own_app" 2>/dev/null) == true ]]; then
+  own_app_running=true
 fi
 
 STEP="Select build-only proxy settings"
@@ -247,8 +271,7 @@ STEP="Build the application image without changing running services"
 env HTTP_PROXY="$BUILD_HTTP_PROXY" HTTPS_PROXY="$BUILD_HTTPS_PROXY" "${COMPOSE[@]}" build app
 
 STEP="Start or verify only this project's database"
-existing_db=$("${COMPOSE[@]}" ps -a -q db 2>/dev/null || true)
-"${COMPOSE[@]}" up -d --no-build db
+"${COMPOSE[@]}" up -d --no-build --no-recreate db
 healthy=false
 for attempt in $(seq 1 60); do
   db_id=$("${COMPOSE[@]}" ps -q db)
@@ -260,33 +283,40 @@ for attempt in $(seq 1 60); do
 done
 [[ $healthy == true ]] || fail "Project database did not become healthy"
 
-BACKUP_FILE=''
-if [[ -n $existing_db ]]; then
-  STEP="Back up the existing project database before migration"
-  mkdir -p "$BACKUP_DIR"
-  chmod 700 "$BACKUP_DIR"
-  BACKUP_FILE="$BACKUP_DIR/pre-deploy-$(date -u +%Y%m%dT%H%M%SZ)-$$.dump"
-  partial="$BACKUP_FILE.partial"
-  trap 'rm -f "${partial:-}"; on_error "$LINENO" "$BASH_COMMAND"' ERR
-  "${COMPOSE[@]}" exec -T db sh -c \
-    'PGPASSWORD="$POSTGRES_PASSWORD" pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > "$partial"
-  [[ -s $partial ]] || fail "Database backup is empty"
-  mv "$partial" "$BACKUP_FILE"
-  sha256sum "$BACKUP_FILE" > "$BACKUP_FILE.sha256"
-  trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
-  printf 'Backup created: %s\n' "$BACKUP_FILE"
+STEP="Stop this project's application before backup and migration"
+if [[ $own_app_running == true ]]; then
+  "${COMPOSE[@]}" stop app
 fi
+
+BACKUP_FILE=''
+STEP="Back up the project database before migration"
+if [[ ! -d $BACKUP_DIR ]]; then
+  mkdir -p -m 700 "$BACKUP_DIR"
+fi
+backup_mode=$(stat -c '%a' "$BACKUP_DIR")
+(( (8#$backup_mode & 8#077) == 0 )) || fail "Backup directory must not be accessible to group or others: $BACKUP_DIR"
+BACKUP_FILE="$BACKUP_DIR/pre-deploy-$(date -u +%Y%m%dT%H%M%SZ)-$$.dump"
+partial="$BACKUP_FILE.partial"
+trap 'rm -f "${partial:-}"' EXIT
+"${COMPOSE[@]}" exec -T db sh -c \
+  'PGPASSWORD="$POSTGRES_PASSWORD" pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > "$partial"
+[[ -s $partial ]] || fail "Database backup is empty"
+mv "$partial" "$BACKUP_FILE"
+partial=''
+sha256sum "$BACKUP_FILE" > "$BACKUP_FILE.sha256"
+trap - EXIT
+printf 'Backup created: %s\n' "$BACKUP_FILE"
 
 STEP="Apply embedded migrations with the advisory lock"
 "${COMPOSE[@]}" run --rm --no-deps app migrate
 
-STEP="Verify direct provider access without runtime proxy variables"
-"${COMPOSE[@]}" run --rm --no-deps --entrypoint sh app -c \
-  'test -z "${HTTP_PROXY:-}${HTTPS_PROXY:-}${http_proxy:-}${https_proxy:-}" && getent hosts api.candoosms.com >/dev/null && wget -q -T 15 -O /dev/null https://api.candoosms.com'
-"${COMPOSE[@]}" run --rm --no-deps app admin provider-balance >/dev/null
+if [[ $SEND_ENABLED == true || $STATUS_ENABLED == true || $INBOUND_ENABLED == true ]]; then
+  STEP="Verify direct provider access"
+  "${COMPOSE[@]}" run --rm --no-deps app admin provider-balance >/dev/null
+fi
 
 STEP="Start or update only this project's application"
-"${COMPOSE[@]}" up -d --no-build app
+"${COMPOSE[@]}" up -d --no-build --no-deps app
 healthy=false
 for attempt in $(seq 1 60); do
   if curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$APP_PORT/health" >/dev/null 2>&1; then
