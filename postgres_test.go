@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/gofiber/fiber/v3"
 	"io"
@@ -16,6 +17,51 @@ import (
 	"testing"
 	"time"
 )
+
+type testStatusProvider struct {
+	mu       sync.Mutex
+	queries  []StatusQuery
+	lookupFn func(context.Context, StatusQuery) (map[int64]Observation, error)
+}
+
+func (p *testStatusProvider) Submit(context.Context, []ProviderMessage) SubmitResult {
+	return SubmitResult{Items: map[int64]Observation{}}
+}
+func (p *testStatusProvider) Lookup(ctx context.Context, q StatusQuery) (map[int64]Observation, error) {
+	p.mu.Lock()
+	q.IDs = append([]int64(nil), q.IDs...)
+	p.queries = append(p.queries, q)
+	fn := p.lookupFn
+	p.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, q)
+	}
+	out := make(map[int64]Observation, len(q.IDs))
+	for _, id := range q.IDs {
+		o := Observation{Code: 1, Status: "DELIVERED", Valid: true}
+		if q.ByMessageID {
+			o.MessageID = id
+		} else {
+			o.Correlation = id
+			o.MessageID = id + 1
+		}
+		out[id] = o
+	}
+	return out, nil
+}
+func (p *testStatusProvider) FetchInbound(context.Context, time.Time, time.Time, int) (InboundPage, error) {
+	return InboundPage{}, nil
+}
+func (p *testStatusProvider) recordedQueries() []StatusQuery {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]StatusQuery(nil), p.queries...)
+}
+func (p *testStatusProvider) clearQueries() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.queries = nil
+}
 
 // Requires an explicitly disposable PostgreSQL database. The suite creates an isolated
 // schema and removes only that schema; it never drops the caller's database.
@@ -126,7 +172,10 @@ func TestPostgresGateway(t *testing.T) {
 			t.Fatalf("inbound owner should prevent reactivation for another customer: %v", err)
 		}
 	})
-	worker := newWorkers(s, nil, c)
+	c.StatusEnabled, c.StatusRate, c.StatusBatch = true, 100, 10
+	provider := &testStatusProvider{}
+	worker := newWorkers(s, provider, c)
+	worker.status.readyAt = time.Now().Add(-time.Second)
 	worker.healthy.Store(true)
 	api, e := newAPI(ctx, s, worker, c)
 	if e != nil {
@@ -206,12 +255,155 @@ func TestPostgresGateway(t *testing.T) {
 	if e = json.Unmarshal(rr.Body.Bytes(), &detail); e != nil || detail.Financial != "review" || detail.ReservedAmountToman != nil {
 		t.Fatal("finance compatibility", e)
 	}
+	if _, e = s.pool.Exec(ctx, `UPDATE messages SET submitted_at=now(),status='provider_accepted',verification_state='provisional' WHERE id=$1`, first.Message.ID); e != nil {
+		t.Fatal(e)
+	}
+	var firstCorrelation int64
+	if e = s.pool.QueryRow(ctx, `SELECT provider_customer_id FROM messages WHERE id=$1`, first.Message.ID).Scan(&firstCorrelation); e != nil {
+		t.Fatal(e)
+	}
 	rr = request("POST", "/v1/messages/lookup", akey, "", fmt.Sprintf(`{"message_ids":[%q],"client_message_ids":["order-1","missing"]}`, first.Message.ID))
 	want(rr, 200)
 	var lookup MessageLookupResponse
-	if e = json.Unmarshal(rr.Body.Bytes(), &lookup); e != nil || len(lookup.Items) != 1 {
+	if e = json.Unmarshal(rr.Body.Bytes(), &lookup); e != nil || len(lookup.Items) != 1 || lookup.Items[0].Status != "delivered" || lookup.Items[0].Verification != "provisional" || lookup.Items[0].LastStatus == nil {
 		t.Fatal("lookup duplicates", e)
 	}
+	if got := lookup.Items[0]; got.Delivered == nil || !got.Delivered.Equal(*got.LastStatus) {
+		t.Fatalf("fresh delivery lacks its observation time: %+v", got)
+	}
+	provider.lookupFn = func(context.Context, StatusQuery) (map[int64]Observation, error) {
+		return nil, errors.New("provider unavailable")
+	}
+	rr = request("POST", "/v1/messages/lookup", akey, "", fmt.Sprintf(`{"message_ids":[%q]}`, first.Message.ID))
+	want(rr, 503)
+	if strings.Contains(rr.Body.String(), "provider_accepted") {
+		t.Fatal("provider failure returned stale status")
+	}
+	provider.lookupFn = func(context.Context, StatusQuery) (map[int64]Observation, error) {
+		return map[int64]Observation{}, nil
+	}
+	rr = request("POST", "/v1/messages/lookup", akey, "", fmt.Sprintf(`{"message_ids":[%q]}`, first.Message.ID))
+	want(rr, 503)
+	provider.lookupFn = func(_ context.Context, q StatusQuery) (map[int64]Observation, error) {
+		return map[int64]Observation{q.IDs[0]: {Code: -1, Status: "NOT FOUND", Valid: true}}, nil
+	}
+	rr = request("POST", "/v1/messages/lookup", akey, "", fmt.Sprintf(`{"message_ids":[%q]}`, first.Message.ID))
+	want(rr, 503)
+	provider.lookupFn = nil
+
+	unsubmittedID := accepted.Messages[0].ID
+	provider.clearQueries()
+	rr = request("POST", "/v1/messages/lookup", akey, "", fmt.Sprintf(`{"message_ids":[%q]}`, unsubmittedID))
+	want(rr, 409)
+	if len(provider.recordedQueries()) != 0 {
+		t.Fatal("unsubmitted message was queried")
+	}
+
+	batchLookup := fmt.Sprintf(`{"message_ids":[%q,%q]}`, accepted.Messages[0].ID, accepted.Messages[1].ID)
+	current := map[int64]Observation{}
+	var correlations [2]int64
+	for i, msg := range accepted.Messages {
+		if err := s.pool.QueryRow(ctx, `UPDATE messages SET submitted_at=now() WHERE id=$1 RETURNING provider_customer_id`, msg.ID).Scan(&correlations[i]); err != nil {
+			t.Fatal(err)
+		}
+		current[correlations[i]] = Observation{Correlation: correlations[i], Code: 2, Valid: true}
+	}
+	provider.lookupFn = func(_ context.Context, q StatusQuery) (map[int64]Observation, error) {
+		result := make(map[int64]Observation)
+		for _, id := range q.IDs {
+			if o, ok := current[id]; ok {
+				result[id] = o
+			}
+		}
+		return result, nil
+	}
+	checkBatch := func(firstStatus, secondStatus string) {
+		t.Helper()
+		reply := request("POST", "/v1/messages/lookup", akey, "", batchLookup)
+		want(reply, 200)
+		var result MessageLookupResponse
+		if err := json.Unmarshal(reply.Body.Bytes(), &result); err != nil || len(result.Items) != 2 {
+			t.Fatalf("batch lookup returned %s", reply.Body.String())
+		}
+		statuses := map[string]string{}
+		for _, item := range result.Items {
+			statuses[item.ID] = item.Status
+		}
+		if statuses[accepted.Messages[0].ID] != firstStatus || statuses[accepted.Messages[1].ID] != secondStatus {
+			t.Fatalf("unexpected batch statuses: %v", statuses)
+		}
+	}
+	checkBatch("delivery_pending", "delivery_pending")
+	current[correlations[0]] = Observation{Correlation: correlations[0], Code: 1, Valid: true}
+	current[correlations[1]] = Observation{Correlation: correlations[1], Code: 3, Valid: true}
+	checkBatch("delivered", "failed")
+	delete(current, correlations[1])
+	rr = request("POST", "/v1/messages/lookup", akey, "", batchLookup)
+	want(rr, 503)
+	var failure struct {
+		Code  string          `json:"code"`
+		Items json.RawMessage `json:"items"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &failure); err != nil || failure.Code != "STATUS_UNAVAILABLE" || failure.Items != nil {
+		t.Fatalf("incomplete batch lookup returned %s", rr.Body.String())
+	}
+	provider.lookupFn = nil
+
+	bBody := strings.Replace(strings.Replace(basicJSON, "order-1", "tenant-b-message", 1), "snd_test", "snd_b", 1)
+	rr = request("POST", "/v1/messages", bkey, "idem_b_message_12345678", bBody)
+	want(rr, 202)
+	var bAccepted SingleResponse
+	if e = json.Unmarshal(rr.Body.Bytes(), &bAccepted); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = s.pool.Exec(ctx, `UPDATE messages SET submitted_at=now() WHERE id=$1`, bAccepted.Message.ID); e != nil {
+		t.Fatal(e)
+	}
+	var bCorrelation int64
+	if e = s.pool.QueryRow(ctx, `SELECT provider_customer_id FROM messages WHERE id=$1`, bAccepted.Message.ID).Scan(&bCorrelation); e != nil {
+		t.Fatal(e)
+	}
+	provider.clearQueries()
+	rr = request("POST", "/v1/messages/lookup", akey, "", fmt.Sprintf(`{"message_ids":[%q,%q]}`, first.Message.ID, bAccepted.Message.ID))
+	want(rr, 200)
+	if e = json.Unmarshal(rr.Body.Bytes(), &lookup); e != nil || len(lookup.Items) != 1 {
+		t.Fatal("cross-tenant lookup result", e)
+	}
+	queries := provider.recordedQueries()
+	if len(queries) != 1 || len(queries[0].IDs) != 1 || queries[0].IDs[0] != firstCorrelation || queries[0].IDs[0] == bCorrelation {
+		t.Fatalf("cross-tenant status queried: %+v", queries)
+	}
+
+	archiveProviderID := int64(987654321)
+	if _, e = s.pool.Exec(ctx, `UPDATE messages SET submitted_at=now()-interval '72 hours',provider_message_id=$2 WHERE id=$1`, first.Message.ID, archiveProviderID); e != nil {
+		t.Fatal(e)
+	}
+	provider.clearQueries()
+	rr = request("POST", "/v1/messages/lookup", akey, "", fmt.Sprintf(`{"message_ids":[%q]}`, first.Message.ID))
+	want(rr, 200)
+	queries = provider.recordedQueries()
+	if len(queries) != 1 || !queries[0].ByMessageID || queries[0].ArchiveDate == "" || len(queries[0].IDs) != 1 || queries[0].IDs[0] != archiveProviderID {
+		t.Fatalf("archive status lookup not selected: %+v", queries)
+	}
+
+	if _, e = s.pool.Exec(ctx, `UPDATE messages SET submitted_at=now()-interval '72 hours',provider_message_id=NULL WHERE id=$1`, unsubmittedID); e != nil {
+		t.Fatal(e)
+	}
+	provider.clearQueries()
+	rr = request("POST", "/v1/messages/lookup", akey, "", fmt.Sprintf(`{"message_ids":[%q]}`, unsubmittedID))
+	want(rr, 503)
+	if len(provider.recordedQueries()) != 0 {
+		t.Fatal("unconfigured archive lookup reached provider")
+	}
+
+	worker.cfg.StatusEnabled = false
+	provider.clearQueries()
+	rr = request("POST", "/v1/messages/lookup", akey, "", fmt.Sprintf(`{"message_ids":[%q]}`, first.Message.ID))
+	want(rr, 503)
+	if len(provider.recordedQueries()) != 0 {
+		t.Fatal("provider queried while status checking disabled")
+	}
+	worker.cfg.StatusEnabled = true
 	rr = request("GET", "/v1/senders", bkey, "", "")
 	want(rr, 200)
 	if strings.Contains(rr.Body.String(), "snd_test") {
@@ -277,6 +469,14 @@ func TestPostgresGateway(t *testing.T) {
 	end := time.Now().UTC()
 	rec := InboundRecord{ProviderID: 123, ServiceNumber: "982142750000", MobileNumber: "989121234567", Message: "incoming", ReceivedDate: end.Add(-time.Minute).Format(time.RFC3339)}
 	in := InboundPage{Items: []InboundRecord{rec, {ProviderID: 124, ServiceNumber: "9899999", MobileNumber: "989121234567", Message: "quarantine", ReceivedDate: rec.ReceivedDate}}, CurrentPage: 0, TotalPages: 1, TotalItems: 2}
+	incomplete := InboundPage{Items: []InboundRecord{}, TotalPages: 1, TotalItems: 10}
+	if e = s.persistInbound(ctx, incomplete, end, 0, time.UTC); e == nil {
+		t.Fatal("inconsistent empty page was persisted")
+	}
+	var checkpointPreserved bool
+	if e = s.pool.QueryRow(ctx, `SELECT window_start < $1 AND page=0 FROM inbound_sync_state WHERE id=1`, end).Scan(&checkpointPreserved); e != nil || !checkpointPreserved {
+		t.Fatalf("invalid page advanced the inbound checkpoint: %v", e)
+	}
 	if e = s.persistInbound(ctx, in, end, 0, time.UTC); e != nil {
 		t.Fatal(e)
 	}
@@ -298,7 +498,33 @@ func TestPostgresGateway(t *testing.T) {
 	if e != nil || len(jobs) != 3 {
 		t.Fatal("claim", len(jobs), e)
 	}
-	attempts, e := s.markSubmitting(ctx, jobs)
+	original, e := acquireGatewaySession(ctx, s)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer original.conn.Close(context.Background())
+	if other, err := acquireGatewaySession(ctx, s); err == nil {
+		other.conn.Close(ctx)
+		t.Fatal("second gateway acquired a live session's lock")
+	}
+	var terminated bool
+	if e = s.pool.QueryRow(ctx, `SELECT pg_terminate_backend($1, 5000)`, original.conn.PgConn().PID()).Scan(&terminated); e != nil || !terminated {
+		t.Fatalf("terminate test lock session: %v", e)
+	}
+	session, e := acquireGatewaySession(ctx, s)
+	if e != nil {
+		t.Fatal("replacement gateway", e)
+	}
+	defer session.conn.Close(context.Background())
+	if stale, err := original.markSubmitting(ctx, jobs, c.HTTPTimeout+5*time.Second); err == nil || len(stale) != 0 {
+		t.Fatal("lost lock session authorized a submission")
+	}
+	probe, cancelProbe := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelProbe()
+	if err := original.monitor(probe); err == nil {
+		t.Fatal("lock monitor failed to report the dead session")
+	}
+	attempts, e := session.markSubmitting(ctx, jobs, c.HTTPTimeout+5*time.Second)
 	if e != nil || len(attempts) != 3 {
 		t.Fatal("attempt persistence", len(attempts), e)
 	}
@@ -355,6 +581,58 @@ func TestPostgresGateway(t *testing.T) {
 	if e = s.pool.QueryRow(ctx, `SELECT delivered_at FROM messages WHERE id=$1 AND status='failed'`, statusJobs[0].ID).Scan(&correctedDelivered); e != nil || !correctedDelivered.Equal(firstDelivered) {
 		t.Fatalf("first delivery observation was erased: %v %v", firstDelivered, correctedDelivered)
 	}
+	t.Run("conflicting provider ID isolates only that result", func(t *testing.T) {
+		for _, clientID := range []string{"conflict", "success", "rejection"} {
+			body := strings.Replace(basicJSON, "order-1", clientID, 1)
+			want(request("POST", "/v1/messages", akey, "idem_conflict_test_"+clientID, body), 202)
+		}
+		batchJobs, err := s.claim(ctx, true, 3)
+		if err != nil || len(batchJobs) != 3 {
+			t.Fatalf("claim collision test jobs: %d %v", len(batchJobs), err)
+		}
+		batchAttempts, err := session.markSubmitting(ctx, batchJobs, c.HTTPTimeout+5*time.Second)
+		if err != nil || len(batchAttempts) != 3 {
+			t.Fatalf("mark collision test jobs: %d %v", len(batchAttempts), err)
+		}
+		conflict, success, rejection := batchJobs[0], batchJobs[1], batchJobs[2]
+		result := SubmitResult{Items: map[int64]Observation{
+			conflict.Correlation:  {MessageID: archiveProviderID, Code: 200, Status: "ACCEPTED", Valid: true},
+			success.Correlation:   {MessageID: 7654321, Code: 200, Status: "ACCEPTED", Valid: true},
+			rejection.Correlation: {Code: 400, Status: "REJECTED", Valid: true},
+		}}
+		if err := s.finishSubmissions(ctx, batchJobs, batchAttempts, result); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			job                  Job
+			state, kind, outcome string
+			mid                  int64
+		}{
+			{conflict, "submission_unknown", "reconcile", "ambiguous", 0},
+			{success, "provider_accepted", "status", "accepted", 7654321},
+			{rejection, "provider_rejected", "status", "rejected", 0},
+		} {
+			var matches bool
+			err := s.pool.QueryRow(ctx, `SELECT m.status=$2 AND j.kind=$3 AND a.outcome=$4 AND COALESCE(m.provider_message_id,0)=$5 AND verification_state='provisional' FROM messages m JOIN message_jobs j ON j.message_id=m.id JOIN submission_attempts a ON a.message_id=m.id WHERE m.id=$1`, tc.job.ID, tc.state, tc.kind, tc.outcome, tc.mid).Scan(&matches)
+			if err != nil || !matches {
+				t.Fatalf("unexpected stored result for %s: %v", tc.state, err)
+			}
+		}
+		if _, err := s.pool.Exec(ctx, `UPDATE message_jobs SET due_at=now()-interval '1 day' WHERE message_id=$1`, conflict.ID); err != nil {
+			t.Fatal(err)
+		}
+		claimed, err := s.claim(ctx, false, 1)
+		if err != nil || len(claimed) != 1 || claimed[0].ID != conflict.ID {
+			t.Fatalf("claim conflict for reconciliation: %v %v", claimed, err)
+		}
+		if err := s.finishStatus(ctx, claimed[0], Observation{MessageID: archiveProviderID, Code: 1, Valid: true}); err != nil {
+			t.Fatal(err)
+		}
+		var unresolved bool
+		if err := s.pool.QueryRow(ctx, `SELECT status='submission_unknown' AND provider_message_id IS NULL AND delivered_at IS NULL AND claim_token IS NULL AND due_at>now() FROM messages m JOIN message_jobs j ON j.message_id=m.id WHERE m.id=$1`, conflict.ID).Scan(&unresolved); err != nil || !unresolved {
+			t.Fatalf("repeated conflict was not deferred: %v", err)
+		}
+	})
 	// Actual Fiber adaptor smoke (not just httptest on the underlying handlers).
 	f := newFiberApp(api, c)
 	req := httptest.NewRequest(http.MethodGet, "/v1/messages/"+first.Message.ID, nil)
@@ -387,4 +665,21 @@ func TestPostgresGateway(t *testing.T) {
 		t.Fatal(e)
 	}
 	want(request("GET", "/v1/senders", akey, "", ""), 401)
+}
+
+func TestFreshStatusProviderCooldown(t *testing.T) {
+	provider := &testStatusProvider{lookupFn: func(context.Context, StatusQuery) (map[int64]Observation, error) {
+		return nil, &ProviderError{RetryAfter: time.Minute}
+	}}
+	w := newWorkers(nil, provider, Config{StatusEnabled: true, StatusRate: 10, StatusBatch: 10, Lease: time.Minute})
+	w.status.readyAt = time.Now()
+	targets := []statusTarget{{Correlation: 1}}
+	if err := w.freshStatus(context.Background(), targets); err == nil {
+		t.Fatal("provider failure accepted")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := w.freshStatus(ctx, targets); err == nil || len(provider.recordedQueries()) != 1 || time.Until(time.Unix(0, w.statusCooldownUntil.Load())) < 30*time.Second {
+		t.Fatal("fresh lookup failed to enforce shared provider cooldown")
+	}
 }
