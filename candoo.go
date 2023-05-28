@@ -67,11 +67,31 @@ type InboundRecord struct {
 	Message       string `json:"message"`
 	ReceivedDate  string `json:"receivedDate"`
 }
+
+const inboundPageSize = 100
+
 type InboundPage struct {
 	Items                   []InboundRecord
 	CurrentPage, TotalPages int
 	TotalItems              int64
 }
+
+// Candoo deployments can represent an empty result as zero pages or one empty page.
+func (p InboundPage) validCounts(page int) bool {
+	if page < 0 || p.CurrentPage != page || p.Items == nil || p.TotalItems < 0 {
+		return false
+	}
+	if p.TotalItems == 0 {
+		return page == 0 && len(p.Items) == 0 && (p.TotalPages == 0 || p.TotalPages == 1)
+	}
+	last := (p.TotalItems - 1) / inboundPageSize
+	if int64(p.TotalPages) != last+1 || int64(page) > last {
+		return false
+	}
+	expected := min(int64(inboundPageSize), p.TotalItems-int64(page)*inboundPageSize)
+	return int64(len(p.Items)) == expected
+}
+
 type Provider interface {
 	Submit(context.Context, []ProviderMessage) SubmitResult
 	Lookup(context.Context, StatusQuery) (map[int64]Observation, error)
@@ -294,7 +314,7 @@ func (p *Candoo) Lookup(ctx context.Context, q StatusQuery) (map[int64]Observati
 }
 func (p *Candoo) FetchInbound(ctx context.Context, from, to time.Time, page int) (InboundPage, error) {
 	out := InboundPage{}
-	q := url.Values{"dateFrom": {from.In(p.cfg.Location).Format("2006-01-02T15:04:05")}, "dateTo": {to.In(p.cfg.Location).Format("2006-01-02T15:04:05")}, "page": {strconv.Itoa(page)}, "size": {"100"}}
+	q := url.Values{"dateFrom": {from.In(p.cfg.Location).Format("2006-01-02T15:04:05")}, "dateTo": {to.In(p.cfg.Location).Format("2006-01-02T15:04:05")}, "page": {strconv.Itoa(page)}, "size": {strconv.Itoa(inboundPageSize)}}
 	b, code, retry, _, e := p.request(ctx, "GET", candooPrefix+"/inbound-messages?"+q.Encode(), nil)
 	if e != nil {
 		return out, e
@@ -309,19 +329,19 @@ func (p *Candoo) FetchInbound(ctx context.Context, from, to time.Time, page int)
 		TotalPages  *int            `json:"totalPages"`
 		TotalItems  *int64          `json:"totalItems"`
 	}
-	if checkJSONMode(b, true) != nil || json.Unmarshal(b, &raw) != nil || raw.CurrentPage == nil || raw.TotalPages == nil || raw.TotalItems == nil || *raw.CurrentPage != page || *raw.TotalPages < 0 || *raw.TotalItems < 0 || raw.Items != nil && raw.Alternate != nil {
+	if checkJSONMode(b, true) != nil || json.Unmarshal(b, &raw) != nil || raw.CurrentPage == nil || raw.TotalPages == nil || raw.TotalItems == nil || raw.Items != nil && raw.Alternate != nil {
 		return out, errors.New("invalid inbound page")
 	}
 	out.Items = raw.Items
 	if out.Items == nil {
 		out.Items = raw.Alternate
 	}
-	if out.Items == nil || len(out.Items) > 100 || len(out.Items) == 0 && page+1 < *raw.TotalPages {
-		return out, errors.New("invalid inbound records")
-	}
 	out.CurrentPage = *raw.CurrentPage
 	out.TotalPages = *raw.TotalPages
 	out.TotalItems = *raw.TotalItems
+	if !out.validCounts(page) {
+		return InboundPage{}, errors.New("inconsistent inbound page counts")
+	}
 	return out, nil
 }
 func (p *Candoo) balance(ctx context.Context) (json.Number, error) {
