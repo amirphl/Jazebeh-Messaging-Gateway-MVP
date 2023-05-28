@@ -35,7 +35,13 @@ func (s *Store) detail(ctx context.Context, tenant, id string) (Detail, error) {
 	return d, nil
 }
 
-func (s *Store) lookup(ctx context.Context, tenant string, l Lookup) ([]Detail, error) {
+type statusTarget struct {
+	Detail      Detail
+	Correlation int64
+	ProviderID  *int64
+}
+
+func (s *Store) lookupStatusTargets(ctx context.Context, tenant string, l Lookup) ([]statusTarget, error) {
 	if l.IDs == nil {
 		l.IDs = []string{}
 	}
@@ -46,18 +52,20 @@ func (s *Store) lookup(ctx context.Context, tenant string, l Lookup) ([]Detail, 
 	for _, id := range l.IDs {
 		pgIDs = append(pgIDs, uuidValue(id))
 	}
-	rows, e := s.pool.Query(ctx, `SELECT `+detailCols+` FROM messages WHERE customer_id=$1 AND (id=ANY($2::uuid[]) OR client_message_id=ANY($3::text[])) ORDER BY created_at DESC,id DESC`, tenant, pgIDs, l.ClientIDs)
+	rows, e := s.pool.Query(ctx, `SELECT `+detailCols+`,provider_customer_id,provider_message_id FROM messages WHERE customer_id=$1 AND (id=ANY($2::uuid[]) OR client_message_id=ANY($3::text[])) ORDER BY created_at DESC,id DESC`, tenant, pgIDs, l.ClientIDs)
 	if e != nil {
 		return nil, dbError(e)
 	}
 	defer rows.Close()
-	out := []Detail{}
+	out := []statusTarget{}
 	for rows.Next() {
-		d, e := scanDetail(rows)
+		t := statusTarget{Detail: Detail{Financial: "review"}}
+		d := &t.Detail
+		e = rows.Scan(&d.ID, &d.ClientID, &d.Reference, &d.Sender, &d.Recipient, &d.Type, &d.Status, &d.Verification, &d.Created, &d.Submitted, &d.ProviderAccepted, &d.LastStatus, &d.Delivered, &t.Correlation, &t.ProviderID)
 		if e != nil {
 			return nil, dbError(e)
 		}
-		out = append(out, d)
+		out = append(out, t)
 	}
 	if e = rows.Err(); e != nil {
 		return nil, dbError(e)
