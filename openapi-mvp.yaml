@@ -201,8 +201,8 @@ paths:
       tags:
       - Messages
       operationId: lookupMessages
-      summary: Look up multiple messages
-      description: Use a bounded list of Jazebeh message IDs and/or client message IDs. Results are tenant-scoped.
+      summary: Get fresh status for multiple messages
+      description: Use a list of up to 100 Jazebeh message IDs and/or client message IDs. Matching submitted messages are checked with Candoo; the request fails rather than returning stored statuses if a fresh result is unavailable. Results are tenant-scoped. Unmatched IDs are omitted.
       x-required-scopes:
       - messages:read
       parameters:
@@ -215,7 +215,7 @@ paths:
               $ref: '#/components/schemas/MessageLookupRequest'
       responses:
         '200':
-          description: Matching messages.
+          description: Matching message details with fresh Candoo statuses.
           content:
             application/json:
               schema:
@@ -896,16 +896,17 @@ components:
     MessageLookupRequest:
       type: object
       additionalProperties: false
+      description: Must contain at least one identifier and no more than 100 identifiers total across both arrays.
       properties:
         message_ids:
           type: array
-          maxItems: 1000
+          maxItems: 100
           items:
             type: string
             format: uuid
         client_message_ids:
           type: array
-          maxItems: 1000
+          maxItems: 100
           items:
             type: string
             maxLength: 128
