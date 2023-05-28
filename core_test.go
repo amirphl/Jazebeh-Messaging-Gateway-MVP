@@ -42,6 +42,39 @@ func TestSendValidation(t *testing.T) {
 		t.Fatal("invalid UTF8 accepted")
 	}
 }
+func TestLookupRequestLimit(t *testing.T) {
+	makeIDs := func(n int) []string {
+		ids := make([]string, n)
+		for i := range ids {
+			ids[i] = uuid()
+		}
+		return ids
+	}
+	tests := []struct {
+		name       string
+		messageIDs int
+		clientIDs  int
+		wantErr    bool
+	}{
+		{name: "100 combined IDs accepted", messageIDs: 50, clientIDs: 50},
+		{name: "101 combined IDs rejected", messageIDs: 50, clientIDs: 51, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body, e := json.Marshal(Lookup{
+				IDs:       makeIDs(tt.messageIDs),
+				ClientIDs: makeIDs(tt.clientIDs),
+			})
+			if e != nil {
+				t.Fatal(e)
+			}
+			_, e = parseLookupRequest(body)
+			if (e != nil) != tt.wantErr {
+				t.Fatalf("parseLookupRequest error = %v, wantErr %t", e, tt.wantErr)
+			}
+		})
+	}
+}
 func TestCanonicalIdempotency(t *testing.T) {
 	a, e := parseSend([]byte(basicJSON), false, 1000)
 	if e != nil {
