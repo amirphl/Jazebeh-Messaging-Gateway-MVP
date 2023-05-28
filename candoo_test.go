@@ -124,3 +124,29 @@ func TestProviderRetryAfter(t *testing.T) {
 		t.Fatalf("retry-after parse failed: %s", d)
 	}
 }
+
+func TestInboundPaginationCounts(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		page, pages, total, count int
+		want                      bool
+	}{
+		{"empty zero pages", 0, 0, 0, 0, true},
+		{"empty single page", 0, 1, 0, 0, true},
+		{"empty nonempty result", 0, 1, 10, 0, false},
+		{"short intermediate page", 0, 2, 101, 99, false},
+		{"full intermediate page", 0, 2, 101, 100, true},
+		{"partial final page", 1, 2, 101, 1, true},
+		{"short final page", 1, 2, 102, 1, false},
+		{"full final page", 1, 2, 200, 100, true},
+		{"missing page", 0, 1, 101, 100, false},
+		{"page past end", 1, 1, 99, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := InboundPage{Items: make([]InboundRecord, tc.count), CurrentPage: tc.page, TotalPages: tc.pages, TotalItems: int64(tc.total)}
+			if got := page.validCounts(tc.page); got != tc.want {
+				t.Errorf("validCounts = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
