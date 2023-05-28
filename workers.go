@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"log/slog"
 	"math/rand"
@@ -56,7 +57,7 @@ func (s *Store) expireSubmissions(ctx context.Context) error {
 	 SELECT message_id,'failed','manual_review' FROM removed`)
 	return e
 }
-func (s *Store) markSubmitting(ctx context.Context, jobs []Job) (map[string]string, error) {
+func (session *gatewaySession) markSubmitting(ctx context.Context, jobs []Job, leaseMargin time.Duration) (map[string]string, error) {
 	if len(jobs) == 0 {
 		return map[string]string{}, nil
 	}
@@ -65,11 +66,13 @@ func (s *Store) markSubmitting(ctx context.Context, jobs []Job) (map[string]stri
 		ids = append(ids, uuidValue(j.ID))
 	}
 	// One SQL statement, one durable commit before any provider I/O.
-	rows, e := s.pool.Query(ctx, `WITH claimed AS (
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	rows, e := session.conn.Query(ctx, `WITH claimed AS (
   UPDATE message_jobs SET attempts=attempts+1 WHERE message_id=ANY($1::uuid[]) AND claim_token=$2 AND kind='submit' AND lease_until>now()+$3::bigint*interval '1 millisecond' RETURNING message_id
  ), marked AS (
   UPDATE messages m SET status='submitting',submitted_at=now() FROM claimed c WHERE m.id=c.message_id AND m.status IN ('accepted','queued') AND (m.validity_seconds=0 OR m.created_at+m.validity_seconds*interval '1 second'>now()) RETURNING m.id
- ) INSERT INTO submission_attempts(id,message_id,batch_id) SELECT gen_random_uuid(),id,$4 FROM marked RETURNING message_id::text,id::text`, ids, jobs[0].Token, (s.cfg.HTTPTimeout + 5*time.Second).Milliseconds(), uuid())
+ ) INSERT INTO submission_attempts(id,message_id,batch_id) SELECT gen_random_uuid(),id,$4 FROM marked RETURNING message_id::text,id::text`, ids, jobs[0].Token, leaseMargin.Milliseconds(), uuid())
 	if e != nil {
 		return nil, e
 	}
@@ -123,10 +126,6 @@ func (s *Store) finishSubmitTx(ctx context.Context, tx pgx.Tx, j Job, attempt st
 			status, kind, outcome = "provider_accepted", "status", "accepted"
 		case "REJECTED":
 			status, kind, outcome = "provider_rejected", "status", "rejected"
-			if mid == nil {
-				kind = ""
-				verify = "verified"
-			}
 		}
 	} else if r.SafeRetry {
 		outcome = "not_transmitted"
@@ -168,14 +167,35 @@ func (s *Store) finishSubmissions(ctx context.Context, jobs []Job, attempts map[
 	defer rollback(tx)
 	for _, j := range jobs {
 		if a, ok := attempts[j.ID]; ok {
-			if e = s.finishSubmitTx(ctx, tx, j, a, r); e != nil {
+			// A provider ID collision must roll back only this result.
+			e = pgx.BeginFunc(ctx, tx, func(item pgx.Tx) error {
+				return s.finishSubmitTx(ctx, item, j, a, r)
+			})
+			if providerIDConflict(e) {
+				e = s.finishSubmitTx(ctx, tx, j, a, SubmitResult{ErrorCode: "PROVIDER_ID_CONFLICT"})
+			}
+			if e != nil {
 				return e
 			}
 		}
 	}
 	return tx.Commit(ctx)
 }
+func providerIDConflict(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "messages_provider_id"
+}
+
 func (s *Store) finishStatus(ctx context.Context, j Job, o Observation) error {
+	err := s.persistStatus(ctx, j, o)
+	if providerIDConflict(err) {
+		// Treat a repeated conflicting ID as unresolved and use normal polling backoff.
+		return s.persistStatus(ctx, j, Observation{})
+	}
+	return err
+}
+
+func (s *Store) persistStatus(ctx context.Context, j Job, o Observation) error {
 	tx, e := s.pool.Begin(ctx)
 	if e != nil {
 		return e
@@ -261,12 +281,12 @@ func shortCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 func persistCtx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), 15*time.Second)
 }
-func (w *Workers) start(ctx context.Context) {
+func (w *Workers) start(ctx context.Context, session *gatewaySession) {
 	w.healthy.Store(true)
 	w.launch(ctx, w.maintenance)
 	if w.cfg.SendEnabled {
 		for i := 0; i < w.cfg.SubmitWorkers; i++ {
-			w.launch(ctx, w.submitLoop)
+			w.launch(ctx, func(ctx context.Context) { w.submitLoop(ctx, session) })
 		}
 	}
 	if w.cfg.StatusEnabled {
@@ -340,7 +360,7 @@ func (w *Workers) cooldown(r SubmitResult) {
 	extendCooldown(&w.cooldownUntil, delay)
 	slog.Warn("provider submit cooldown", "code", r.ErrorCode, "seconds", int(delay.Seconds()))
 }
-func (w *Workers) submitLoop(ctx context.Context) {
+func (w *Workers) submitLoop(ctx context.Context, session *gatewaySession) {
 	n := min(w.cfg.ProviderBatch, w.cfg.SendRate)
 	for ctx.Err() == nil {
 		if wait := time.Until(time.Unix(0, w.cooldownUntil.Load())); wait > 0 {
@@ -370,7 +390,7 @@ func (w *Workers) submitLoop(ctx context.Context) {
 			continue
 		}
 		c, cancel = shortCtx(ctx)
-		attempts, e := w.store.markSubmitting(c, jobs)
+		attempts, e := session.markSubmitting(c, jobs, w.cfg.HTTPTimeout+5*time.Second)
 		cancel()
 		if e != nil {
 			slog.Warn("submission preparation failed")
@@ -468,11 +488,8 @@ func (w *Workers) statusLoop(ctx context.Context) {
 				continue
 			}
 			var observations map[int64]Observation
-			observations, e = w.provider.Lookup(ctx, g.q)
+			observations, e = w.lookupStatus(ctx, g.q)
 			if e != nil {
-				delay := retryAfter(e)
-				w.status.cooldown(delay)
-				extendCooldown(&w.statusCooldownUntil, delay)
 				slog.Warn("provider status lookup failed")
 			}
 			c, cancel := persistCtx()
@@ -492,6 +509,113 @@ func (w *Workers) statusLoop(ctx context.Context) {
 			cancel()
 		}
 	}
+}
+
+func (w *Workers) lookupStatus(ctx context.Context, q StatusQuery) (map[int64]Observation, error) {
+	observations, err := w.provider.Lookup(ctx, q)
+	if delay := retryAfter(err); delay > 0 {
+		w.status.cooldown(delay)
+		extendCooldown(&w.statusCooldownUntil, delay)
+	}
+	return observations, err
+}
+
+func applyObservation(tg *statusTarget, o Observation, now time.Time) error {
+	if !o.Valid {
+		return errors.New("missing provider status")
+	}
+	if o.Code == -1 {
+		return errors.New("provider does not recognize the message")
+	}
+	state, known := mapStatus(o.Code)
+	if !known {
+		return errors.New("unrecognized provider status")
+	}
+	if state == "delivered" && tg.Detail.Delivered == nil {
+		tg.Detail.Delivered = &now
+	}
+	tg.Detail.Status = state
+	tg.Detail.Verification = "provisional"
+	tg.Detail.LastStatus = &now
+	return nil
+}
+
+// freshStatus queries the provider for every matched submitted message and
+// overwrites the stored status with the freshly observed state. It fails the
+// complete lookup rather than returning stale or partial data.
+func (w *Workers) freshStatus(ctx context.Context, targets []statusTarget) error {
+	if !w.cfg.StatusEnabled {
+		return problem(503, "STATUS_DISABLED", "Provider status checking is disabled.")
+	}
+	type group struct {
+		q       StatusQuery
+		targets []*statusTarget
+	}
+	groups := map[string]*group{}
+	order := []string{}
+	for i := range targets {
+		tg := &targets[i]
+		date := ""
+		by := false
+		if tg.Detail.Submitted != nil && time.Since(*tg.Detail.Submitted) >= 48*time.Hour {
+			date = tg.Detail.Submitted.In(w.cfg.Location).Format("2006-01-02")
+			by = tg.ProviderID != nil
+			if !by && w.cfg.ArchiveCustomerPath == "" {
+				return problem(503, "STATUS_UNAVAILABLE", "Archive status lookup is not configured for this message.")
+			}
+		}
+		key := date
+		if by {
+			key += "/id"
+		}
+		g := groups[key]
+		if g == nil {
+			g = &group{q: StatusQuery{ByMessageID: by, ArchiveDate: date}}
+			groups[key] = g
+			order = append(order, key)
+		}
+		g.targets = append(g.targets, tg)
+	}
+	for _, key := range order {
+		g := groups[key]
+		for start := 0; start < len(g.targets); start += w.cfg.StatusBatch {
+			end := min(start+w.cfg.StatusBatch, len(g.targets))
+			chunk := g.targets[start:end]
+			ids := make([]int64, 0, len(chunk))
+			for _, tg := range chunk {
+				if g.q.ByMessageID {
+					ids = append(ids, *tg.ProviderID)
+				} else {
+					ids = append(ids, tg.Correlation)
+				}
+			}
+			pctx, cancel := context.WithTimeout(ctx, w.cfg.Lease/3)
+			e := w.status.wait(pctx, 1)
+			cancel()
+			if e != nil {
+				return problem(503, "STATUS_RATE_LIMITED", "Provider status capacity is temporarily unavailable.")
+			}
+			observations, e := w.lookupStatus(ctx, StatusQuery{ByMessageID: g.q.ByMessageID, ArchiveDate: g.q.ArchiveDate, IDs: ids})
+			if e != nil {
+				return problem(503, "STATUS_UNAVAILABLE", "Provider status lookup failed.")
+			}
+			now := time.Now().UTC()
+			for _, tg := range chunk {
+				id := tg.Correlation
+				if g.q.ByMessageID {
+					id = *tg.ProviderID
+				}
+				o := observations[id]
+				if o.Valid && (o.Correlation != 0 && o.Correlation != tg.Correlation || tg.ProviderID != nil && o.MessageID > 0 && o.MessageID != *tg.ProviderID) {
+					o = Observation{}
+				}
+				if e = applyObservation(tg, o, now); e != nil {
+					return problem(503, "STATUS_UNAVAILABLE", "Provider did not return a recognized status for every requested message.")
+				}
+			}
+		}
+	}
+	return nil
 }
 func (w *Workers) inboundLoop(ctx context.Context) {
 	for ctx.Err() == nil {
@@ -566,6 +690,9 @@ func (w *Workers) syncInbound(ctx context.Context) error {
 	return nil
 }
 func (s *Store) persistInbound(ctx context.Context, p InboundPage, end time.Time, page int, loc *time.Location) error {
+	if !p.validCounts(page) {
+		return errors.New("inconsistent inbound page counts")
+	}
 	tx, e := s.pool.Begin(ctx)
 	if e != nil {
 		return e
