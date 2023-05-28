@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
+	"github.com/jackc/pgx/v5"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -88,28 +90,15 @@ func run(args []string) error {
 	if cmd != "serve" {
 		return errors.New("unknown command")
 	}
-	// Prevent accidental second application instance sharing this queue and in-memory provider limiters.
 	lockCtx, release := context.WithTimeout(ctx, 5*time.Second)
-	conn, e := s.pool.Acquire(lockCtx)
+	session, e := acquireGatewaySession(lockCtx, s)
+	release()
 	if e != nil {
-		release()
 		return e
 	}
-	var locked bool
-	e = conn.QueryRow(lockCtx, `SELECT pg_try_advisory_lock(861927122)`).Scan(&locked)
-	release()
-	if e != nil || !locked {
-		conn.Release()
-		return errors.New("another application instance is active")
-	}
-	defer func() {
-		c, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_, _ = conn.Exec(c, `SELECT pg_advisory_unlock(861927122)`)
-		conn.Release()
-	}()
-	workerCtx, cancelWorkers := context.WithCancel(ctx)
-	defer cancelWorkers()
+	defer session.conn.Close(context.Background())
+	ctx, cancelService := context.WithCancelCause(ctx)
+	defer cancelService(nil)
 	provider := newCandoo(cfg)
 	defer provider.client.CloseIdleConnections()
 	workers := newWorkers(s, provider, cfg)
@@ -117,7 +106,12 @@ func run(args []string) error {
 	if e != nil {
 		return e
 	}
-	workers.start(workerCtx)
+	workers.launch(ctx, func(ctx context.Context) {
+		if err := session.monitor(ctx); err != nil {
+			cancelService(err)
+		}
+	})
+	workers.start(ctx, session)
 	// The handler boundary uses net/http semantics, adapted once to Fiber v3.
 	app := newFiberApp(api, cfg)
 	done := make(chan error, 1)
@@ -125,15 +119,57 @@ func run(args []string) error {
 	slog.Info("gateway started", "version", version, "port", cfg.Port, "send_enabled", cfg.SendEnabled, "inbound_enabled", cfg.InboundEnabled)
 	select {
 	case <-ctx.Done():
+		if !errors.Is(context.Cause(ctx), context.Canceled) {
+			e = context.Cause(ctx)
+		}
 	case e = <-done:
 		stop()
 	}
-	cancelWorkers()
+	cancelService(nil)
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancelShutdown()
 	_ = app.ShutdownWithContext(shutdownCtx)
 	workers.wg.Wait()
 	return e
+}
+
+// Use the lock-owning session for every durable submit decision. A reconnected
+// pool can claim a job, but cannot authorize a provider send after session loss.
+type gatewaySession struct {
+	conn *pgx.Conn
+	mu   sync.Mutex // pgx.Conn supports one operation at a time
+}
+
+func acquireGatewaySession(ctx context.Context, s *Store) (*gatewaySession, error) {
+	conn, err := pgx.ConnectConfig(ctx, s.pool.Config().ConnConfig)
+	if err != nil {
+		return nil, err
+	}
+	var locked bool
+	err = conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(861927122)`).Scan(&locked)
+	if err != nil || !locked {
+		conn.Close(context.Background())
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New("another application instance is active")
+	}
+	return &gatewaySession{conn: conn}, nil
+}
+
+func (session *gatewaySession) monitor(ctx context.Context) error {
+	for sleep(ctx, time.Second) {
+		session.mu.Lock()
+		probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+		err := session.conn.Ping(probe)
+		cancel()
+		session.mu.Unlock()
+		if err != nil && ctx.Err() == nil {
+			slog.Error("gateway lock session lost")
+			return errors.New("gateway lock session lost")
+		}
+	}
+	return nil
 }
 
 func newFiberApp(api *API, cfg Config) *fiber.App {
