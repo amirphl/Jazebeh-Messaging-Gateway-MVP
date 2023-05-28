@@ -260,37 +260,31 @@ func (a *API) lookup(w http.ResponseWriter, r *http.Request) {
 		respondError(w, r, e)
 		return
 	}
-	var raw map[string]json.RawMessage
-	var l Lookup
-	if json.Unmarshal(b, &raw) != nil || raw == nil || strictDecode(b, &l) != nil || len(l.IDs)+len(l.ClientIDs) == 0 || len(l.IDs) > 1000 || len(l.ClientIDs) > 1000 {
-		respondError(w, r, problem(400, "INVALID_LOOKUP", "Provide a bounded nonempty ID list."))
+	l, e := parseLookupRequest(b)
+	if e != nil {
+		respondError(w, r, problem(400, "INVALID_LOOKUP", "Provide up to 100 message IDs and/or client message IDs."))
 		return
 	}
-	for k := range raw {
-		if k != "message_ids" && k != "client_message_ids" {
-			respondError(w, r, problem(400, "INVALID_LOOKUP", "Unknown lookup property."))
-			return
-		}
-	}
-	for i, v := range l.IDs {
-		if !uuidRE.MatchString(v) {
-			respondError(w, r, problem(400, "INVALID_LOOKUP", "Invalid message UUID."))
-			return
-		}
-		l.IDs[i] = strings.ToLower(v)
-	}
-	for _, v := range l.ClientIDs {
-		if !bounded(v, 1, 128) {
-			respondError(w, r, problem(400, "INVALID_LOOKUP", "Invalid client message ID."))
-			return
-		}
-	}
-	d, e := a.store.lookup(r.Context(), identity(r).Customer, l)
+	targets, e := a.store.lookupStatusTargets(r.Context(), identity(r).Customer, l)
 	if e != nil {
 		respondError(w, r, e)
 		return
 	}
-	jsonResponse(w, 200, MessageLookupResponse{Items: d})
+	for _, tg := range targets {
+		if tg.Detail.Submitted == nil {
+			respondError(w, r, problem(409, "MESSAGE_NOT_SUBMITTED", "A requested message has not been submitted to the provider yet."))
+			return
+		}
+	}
+	if e = a.workers.freshStatus(r.Context(), targets); e != nil {
+		respondError(w, r, e)
+		return
+	}
+	items := make([]Detail, 0, len(targets))
+	for _, tg := range targets {
+		items = append(items, tg.Detail)
+	}
+	jsonResponse(w, 200, MessageLookupResponse{Items: items})
 }
 func (a *API) listSenders(w http.ResponseWriter, r *http.Request) {
 	d, e := a.store.senders(r.Context(), identity(r).Customer)
