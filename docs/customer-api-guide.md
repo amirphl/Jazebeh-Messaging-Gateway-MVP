@@ -81,6 +81,8 @@ jq -n --arg id "$CLIENT_ID" '{client_message_ids:[$id]}' |
     -H 'Content-Type: application/json' --data-binary @- | jq '.items'
 ```
 
+Batch lookup accepts up to 100 identifiers across both lists. It checks the provider for each matching message. If a message is awaiting submission, the request can return 409. If a fresh status is unavailable for any match, the whole request returns 503. Use the single-message GET endpoint to read the stored status.
+
 ## Other endpoints
 
 Paths are relative to the base URL. All calls require the customer’s API key.
