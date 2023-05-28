@@ -100,6 +100,8 @@ curl -sS -X POST "$BASE/messages" \
 
 This returns HTTP 202 after the PostgreSQL transaction commits. The initial configuration leaves provider submission disabled: test messages are accepted into the persistent queue, not sent. Use a disposable development database when experimenting. Do not enable real sending on a database with synthetic test messages pending. Retries with the same idempotency key and equivalent request return the original result. A reused key with a different payload returns 409. The customer should store the returned UUID and use `GET /v1/messages/{message_id}`. See `openapi-mvp.yaml` for all request and response schemas, error codes, scopes and examples.
 
+`POST /v1/messages/lookup` returns fresh Candoo statuses rather than the stored snapshot: it accepts up to 100 total `message_ids` and `client_message_ids`, queries Candoo for every matched, submitted message, and returns an error instead of stale or partial data if any requested message cannot be freshly checked. Requesting a message that has not yet been submitted fails with `MESSAGE_NOT_SUBMITTED`; provider-side unavailability or unconfigured archive lookups return `503`. `GET /v1/messages/{message_id}` and the report endpoints continue to return stored gateway state.
+
 | Method | Path (relative to `/v1`) | Scope |
 |---|---|---|
 | POST | `/messages` | messages:send |
@@ -185,6 +187,18 @@ curl -fsS -G "$BASE/reports/summary" -H "X-API-Key: $CUSTOMER_API_KEY" \
 docker compose exec -T app /app/jazebeh admin unknown-list
 docker compose exec -T app /app/jazebeh admin status-recheck --message "$MESSAGE_ID"
 ```
+
+To poll a single canary message by the UUID printed by `production-canary.py`, run:
+
+```sh
+python3 scripts/check_message_status.py "$MESSAGE_ID" \
+  --base https://api.jazebeh.ir \
+  --interval-seconds 10 \
+  --timeout-seconds 900
+```
+
+Set `MESSAGE_ID` to the UUID printed for that message.
+The script prompts for the customer API key without displaying it, polls immediately and then every 10 seconds, and stops on a terminal status or timeout. It exits successfully only when the status is `delivered`; a rejection, review state, or timeout exits nonzero. The key needs the `messages:read` scope. For local testing, omit `--base` to use `http://127.0.0.1:8080`.
 
 To stop new provider submissions, set `CANDOO_SEND_ENABLED=false` in `.env.app` and recreate the app as shown below. Keep `CANDOO_STATUS_ENABLED=true` to continue reconciliation.
 
