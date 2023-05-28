@@ -249,6 +249,31 @@ func validateSendShape(raw json.RawMessage) error {
 	}
 	return nil
 }
+func parseLookupRequest(b []byte) (Lookup, error) {
+	var raw map[string]json.RawMessage
+	var l Lookup
+	if json.Unmarshal(b, &raw) != nil || raw == nil || strictDecode(b, &l) != nil || len(l.IDs)+len(l.ClientIDs) == 0 || len(l.IDs)+len(l.ClientIDs) > 100 {
+		return Lookup{}, errors.New("invalid lookup request")
+	}
+	for k := range raw {
+		if k != "message_ids" && k != "client_message_ids" {
+			return Lookup{}, errors.New("unknown lookup property")
+		}
+	}
+	for i, v := range l.IDs {
+		if !uuidRE.MatchString(v) {
+			return Lookup{}, errors.New("invalid message UUID")
+		}
+		l.IDs[i] = strings.ToLower(v)
+	}
+	for _, v := range l.ClientIDs {
+		if !bounded(v, 1, 128) {
+			return Lookup{}, errors.New("invalid client message ID")
+		}
+	}
+	return l, nil
+}
+
 func parseSend(data []byte, batch bool, max int) ([]SendMessage, error) {
 	if e := checkJSON(data); e != nil {
 		return nil, e
