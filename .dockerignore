@@ -6,3 +6,4 @@ backups/
 *.zip
 coverage.out
 jazebeh
+canary-*.json

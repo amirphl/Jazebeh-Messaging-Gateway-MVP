@@ -332,9 +332,20 @@ The app is published only at `http://127.0.0.1:8080`; configure the existing Ngi
 
 ### Production canary
 
-`python3 scripts/production-canary.py` checks health without sending. Run `python3 scripts/production-canary.py --send` interactively to send one billable message to each of two distinct phones you control, using an existing test customer and assigned sender. The key requires `messages:send`, `messages:read` and `senders:read`. The script checks health and sender assignment, requires a confirmation, checks idempotent replay, and polls the two statuses. Confirm receipt on the phones. A provider-reported delivery is not proof of capacity or an independent handset check.
+After each deployment, run the round-trip check from the checkout. Use the public HTTPS origin to exercise the same route as customers. The command works in Fish and Bash.
 
-Each send run creates a mode-600 `canary-*.json` file in the current directory containing phone numbers, request payloads, idempotency keys and any accepted IDs, but not the API key. Protect and retain it for reconciliation. If a request fails or the process is interrupted, inspect that record and check the existing message using its ID or client message ID before attempting another send. A fresh run uses fresh identifiers and can send additional SMS messages. The canary does not load test, validate real inbound delivery or guarantee future availability.
+```sh
+python3 scripts/production-canary.py --base https://api.jazebeh.ir --end-to-end --poll-seconds 600 --reply-seconds 600
+```
+
+1. Have both phones available and use an active test customer with an assigned two-way service number. Sending, status checks and inbound polling must be enabled. The customer key needs `senders:read`, `messages:send`, `messages:read`, `reports:read` and `inbound:read`. The script prompts privately for the key. Enter the gateway sender ID and two distinct mobile numbers in `989XXXXXXXXX` format.
+2. Check the target origin and enter `SEND TWO` to authorize one billable outbound SMS per phone. The script replays each acceptance with the same idempotency key and verifies the returned message ID. It polls stored status, requests fresh provider status by client message ID, and checks both messages and the delivered count in reports filtered to this run.
+3. As soon as each SMS arrives, reply **from that same phone** to the assigned service number. Send only the code printed in that phone’s SMS, preserving case. You may send both replies while the delivery checks are still running. Inbound imports are asynchronous. The script polls for each phone separately and matches the sender ID, originating number and reply text.
+4. Record the exit status and the private record path. `END-TO-END PASS` means both deliveries, both reports and both replies were observed. A missing reply, unsuccessful delivery, failed API check or timeout produces a nonzero exit. The two timeouts cover separate stages. For an empty inbox check the receiving service number, the sender ownership period and the inbound worker checkpoint using the [inbound operations runbook](docs/inbound-operations.md).
+
+Each send run creates a mode-600 `canary-*.json` in the current directory with the payloads, phone numbers, idempotency keys, accepted IDs and any matched inbound IDs. Keep this file private. If interrupted after a POST, use its existing IDs to check delivery and reports. Retrying an uncertain submission requires the original payload and idempotency key. Starting a new canary creates two new sends.
+
+For a health-only check, omit both mode flags. For the existing outbound-only check, use `--send`. The default origin is `http://127.0.0.1:8080`. Use the public origin above when verifying TLS and proxy routing after deployment.
 
 ## 9. Source layout
 

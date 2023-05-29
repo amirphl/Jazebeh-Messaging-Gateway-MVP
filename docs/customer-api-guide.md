@@ -83,6 +83,45 @@ jq -n --arg id "$CLIENT_ID" '{client_message_ids:[$id]}' |
 
 Batch lookup accepts up to 100 identifiers across both lists. It checks the provider for each matching message. If a message is awaiting submission, the request can return 409. If a fresh status is unavailable for any match, the whole request returns 503. Use the single-message GET endpoint to read the stored status.
 
+## 4. Verify a two-way integration with two phones
+
+Ask for a service number that supports replies and a key with `inbound:read` and `reports:read` in addition to the three scopes above. Your backend uses the opaque `sender_id`; the person replying uses the dialable service number. The sender list returns the ID and label. Ask your Jazebeh contact for the service number if you do not know it.
+
+1. Before sending, record a UTC start time and a reference for this test using the commands below. Add `client_reference` with that reference to each outgoing payload. Use two phones you control, a distinct client message ID and idempotency key per send, and a short, different reply code in each SMS body. Keep a mapping of phone, expected code, client ID and returned gateway UUID.
+2. Track each UUID with the single-message GET in section 3. Once submitted, use the batch lookup to request a fresh observation for both client IDs. Check that the returned IDs match the two accepted messages. A 503 from fresh lookup means the gateway could not obtain a complete fresh result. Read the stored status and retry lookup later.
+3. On each handset, read the SMS and send its code back to the assigned service number from the same SIM that received it. A handset reply is a separate inbound message. Correlate by sender ID, originating phone, reply code and time window. The inbound API has no outbound-message UUID field.
+
+Run this **before** the two sends in the same Bash session as the earlier examples. In the section 2 payload, add `--arg ref "$REF"` to the jq arguments and `client_reference:$ref` to the object.
+
+```bash
+FROM=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+REF=$(uuidgen)
+```
+
+After replying, run the following for each phone. Set `PHONE` to its mobile number. Refresh `TO` on each new poll so a late reply can enter the window.
+
+```bash
+TO=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+curl -fsSG "$BASE/inbound-messages" -H "X-API-Key: $API_KEY" \
+  --data-urlencode "sender_id=$SENDER" --data-urlencode "from_number=${PHONE#+}" \
+  --data-urlencode "from=$FROM" --data-urlencode "to=$TO" |
+  jq '{items, next_cursor}'
+```
+
+Match the expected `message` text and `from_number` for each phone. Persist each `inbound_message_id` so overlapping polls can safely deduplicate replies. If `next_cursor` is present, fetch the remaining pages with the same filters and the **same** `TO` before advancing the window. An HTTP 200 response with no matching item can mean the next import has yet to run. Check the destination service number and ownership at the provider’s receipt time if replies continue to be missing.
+
+Use the same reference to reconcile the outbound report against both accepted UUIDs. The total summary should show two messages and, once delivery is recorded for both, two delivered. Other traffic on the same line is excluded by the reference.
+
+```bash
+for route in messages summary; do
+  extra=()
+  if [[ $route == summary ]]; then extra=(--data-urlencode granularity=total); fi
+  curl -fsSG "$BASE/reports/$route" -H "X-API-Key: $API_KEY" \
+    --data-urlencode "client_reference=$REF" --data-urlencode "sender_id=$SENDER" \
+    --data-urlencode "from=$FROM" --data-urlencode "to=$TO" "${extra[@]}" | jq .
+done
+```
+
 ## Other endpoints
 
 Paths are relative to the base URL. All calls require the customer’s API key.
