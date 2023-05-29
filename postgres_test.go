@@ -125,7 +125,7 @@ func TestPostgresGateway(t *testing.T) {
 	if _, e = s.pool.Exec(ctx, `INSERT INTO senders(id,service_number,label) VALUES('snd_test','982142750000','A'),('snd_b','982142750001','B')`); e != nil {
 		t.Fatal(e)
 	}
-	if _, e = s.pool.Exec(ctx, `INSERT INTO customer_senders(customer_id,sender_id,inbound_enabled,valid_from) VALUES($1,'snd_test',true,now()-interval '1 day'),($2,'snd_b',true,now()-interval '1 day')`, a, b); e != nil {
+	if _, e = s.pool.Exec(ctx, `INSERT INTO customer_senders(customer_id,sender_id,valid_from) VALUES($1,'snd_test',now()-interval '1 day'),($2,'snd_b',now()-interval '1 day')`, a, b); e != nil {
 		t.Fatal(e)
 	}
 	t.Run("exclusive sender assignment", func(t *testing.T) {
@@ -159,18 +159,75 @@ func TestPostgresGateway(t *testing.T) {
 		if err := command("sender-assign", original); err != nil {
 			t.Fatal("repeat assignment", err)
 		}
+		start := func(customer string) time.Time {
+			t.Helper()
+			var at time.Time
+			if err := s.pool.QueryRow(ctx, `SELECT valid_from FROM customer_senders WHERE sender_id=$1 AND customer_id=$2 AND valid_until IS NULL`, sender, customer).Scan(&at); err != nil {
+				t.Fatal(err)
+			}
+			return at
+		}
+		first := start(original)
+		if err := command("sender-reassign", next, "--from-customer", original); err != nil {
+			t.Fatal("transfer", err)
+		}
+		second := start(next)
+		if err := command("sender-reassign", original, "--from-customer", next); err != nil {
+			t.Fatal("return transfer", err)
+		}
+		third := start(original)
+		if err := command("sender-assign", original, "--inbound"); err != nil || !start(original).Equal(third) {
+			t.Fatal("repeat assignment changed the boundary", err)
+		}
 		if err := command("sender-unassign", original); err != nil {
 			t.Fatal(err)
 		}
-		if err := command("sender-assign", next, "--inbound"); err != nil {
-			t.Fatal("transfer after release", err)
-		}
-		if err := command("sender-unassign", next); err != nil {
+		var released time.Time
+		if err := s.pool.QueryRow(ctx, `SELECT max(valid_until) FROM customer_senders WHERE sender_id=$1`, sender).Scan(&released); err != nil {
 			t.Fatal(err)
 		}
-		if err := command("sender-assign", original); safeError(err) != "SENDER_ALREADY_ASSIGNED" {
-			t.Fatalf("inbound owner should prevent reactivation for another customer: %v", err)
+		if err := command("sender-assign", next); err != nil {
+			t.Fatal("assign after release", err)
 		}
+		// Import a delayed page after all transfers, including records exactly on boundaries.
+		times := []time.Time{first.Add(-time.Microsecond), first, second, third, released, start(next)}
+		page := InboundPage{TotalPages: 1}
+		for i, at := range times {
+			page.Items = append(page.Items, InboundRecord{ProviderID: int64(900 + i), ServiceNumber: "982142750002", MobileNumber: "989121234567", Message: fmt.Sprint(i), ReceivedDate: at.Format(time.RFC3339Nano)})
+		}
+		if err := s.persistInbound(ctx, page, time.Now(), 0, time.UTC); err != nil {
+			t.Fatal(err)
+		}
+		for owner, expected := range map[string]string{original: "31", next: "52"} {
+			items, err := s.inbound(ctx, owner, Filter{Sender: sender, Limit: 100})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var received string
+			for _, item := range items.Items {
+				received += item.Message
+			}
+			if received != expected {
+				t.Fatalf("customer read messages %q, want %q", received, expected)
+			}
+			senders, err := s.senders(ctx, owner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			count := 0
+			for _, item := range senders {
+				if item.ID == sender {
+					count++
+				}
+			}
+			if count != 1 {
+				t.Fatalf("repeated assignment listed sender %d times", count)
+			}
+		}
+		if _, err := s.pool.Exec(ctx, `INSERT INTO customer_senders(customer_id,sender_id,enabled,valid_from,valid_until) VALUES($1,$2,false,$3,$4)`, next, sender, first, third); err == nil {
+			t.Fatal("database allowed overlapping historical periods")
+		}
+
 	})
 	c.StatusEnabled, c.StatusRate, c.StatusBatch = true, 100, 10
 	provider := &testStatusProvider{}
