@@ -698,13 +698,33 @@ func (s *Store) persistInbound(ctx context.Context, p InboundPage, end time.Time
 		return e
 	}
 	defer rollback(tx)
+	// Acquire shared locks before the lookup statement takes its snapshot. A
+	// concurrent transfer then commits either before lookup or after import.
+	services := make([]string, 0, len(p.Items))
+	for _, m := range p.Items {
+		services = append(services, strings.TrimPrefix(m.ServiceNumber, "+"))
+	}
+	if _, e = tx.Exec(ctx, `SELECT id FROM senders WHERE service_number=ANY($1::text[]) ORDER BY id FOR SHARE`, services); e != nil {
+		return e
+	}
 	for _, m := range p.Items {
 		t, e := providerTime(m.ReceivedDate, loc)
 		if e != nil || m.ProviderID <= 0 || m.ServiceNumber == "" || m.MobileNumber == "" {
 			return errors.New("malformed inbound record")
 		}
 		service := strings.TrimPrefix(m.ServiceNumber, "+")
-		_, e = tx.Exec(ctx, `INSERT INTO inbound_messages(id,provider_message_id,customer_id,sender_id,service_number,from_number,message,received_at) SELECT $1,$2,owner.customer_id,owner.sender_id,$3,$4,$5,$6 FROM (SELECT 1) x LEFT JOIN LATERAL (SELECT cs.customer_id,cs.sender_id FROM customer_senders cs JOIN senders s ON s.id=cs.sender_id WHERE s.service_number=$3 AND cs.inbound_enabled AND cs.valid_from<=$6 LIMIT 1) owner ON true ON CONFLICT(provider_message_id) DO NOTHING`, uuid(), m.ProviderID, service, strings.TrimPrefix(m.MobileNumber, "+"), m.Message, t)
+		_, e = tx.Exec(ctx, `
+			INSERT INTO inbound_messages(id,provider_message_id,customer_id,sender_id,service_number,from_number,message,received_at)
+			SELECT $1,$2,owner.customer_id,owner.sender_id,$3,$4,$5,$6
+			FROM (VALUES (1)) AS record(dummy)
+			LEFT JOIN LATERAL (
+				SELECT cs.customer_id,cs.sender_id
+				FROM customer_senders cs JOIN senders s ON s.id=cs.sender_id
+				WHERE s.service_number=$3
+				  AND tstzrange(cs.valid_from,cs.valid_until,'[)') @> $6::timestamptz
+				  AND $6 <= statement_timestamp()
+			) owner ON true
+			ON CONFLICT(provider_message_id) DO NOTHING`, uuid(), m.ProviderID, service, strings.TrimPrefix(m.MobileNumber, "+"), m.Message, t)
 		if e != nil {
 			return e
 		}

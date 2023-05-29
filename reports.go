@@ -74,7 +74,7 @@ func (s *Store) lookupStatusTargets(ctx context.Context, tenant string, l Lookup
 }
 
 func (s *Store) senders(ctx context.Context, tenant string) ([]Sender, error) {
-	rows, e := s.pool.Query(ctx, `SELECT s.id,s.label,CASE WHEN s.active AND cs.enabled THEN 'active' ELSE 'disabled' END FROM customer_senders cs JOIN senders s ON s.id=cs.sender_id WHERE cs.customer_id=$1 ORDER BY s.id`, tenant)
+	rows, e := s.pool.Query(ctx, `SELECT s.id,s.label,CASE WHEN s.active AND bool_or(cs.enabled) THEN 'active' ELSE 'disabled' END FROM customer_senders cs JOIN senders s ON s.id=cs.sender_id WHERE cs.customer_id=$1 GROUP BY s.id ORDER BY s.id`, tenant)
 	if e != nil {
 		return nil, dbError(e)
 	}

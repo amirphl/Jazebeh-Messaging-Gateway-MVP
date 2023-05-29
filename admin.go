@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5"
 )
 
 func (s *Store) mutation(ctx context.Context, op, id, sql string, args ...any) error {
@@ -31,6 +31,57 @@ func (s *Store) mutation(ctx context.Context, op, id, sql string, args ...any) e
 	}
 	return tx.Commit(ctx)
 }
+
+// Serialize ownership changes with inbound imports on the same sender row.
+func (s *Store) changeSenderOwner(ctx context.Context, op, sender, customer, previous string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer rollback(tx)
+	var locked string
+	if err = tx.QueryRow(ctx, `SELECT id FROM senders WHERE id=$1 FOR UPDATE`, sender).Scan(&locked); err != nil {
+		return err
+	}
+	var owner string
+	err = tx.QueryRow(ctx, `SELECT customer_id::text FROM customer_senders WHERE sender_id=$1 AND valid_until IS NULL`, sender).Scan(&owner)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	var boundary time.Time
+	if err = tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&boundary); err != nil {
+		return err
+	}
+	switch op {
+	case "sender-assign":
+		if owner != "" && owner != customer {
+			return problem(409, "SENDER_ALREADY_ASSIGNED", "Another customer owns this sender.")
+		}
+	case "sender-reassign", "sender-unassign":
+		if owner != previous {
+			return problem(409, "SENDER_OWNER_MISMATCH", "The expected customer does not own this sender.")
+		}
+		if _, err = tx.Exec(ctx, `UPDATE customer_senders SET enabled=false,valid_until=$2 WHERE sender_id=$1 AND valid_until IS NULL`, sender, boundary); err != nil {
+			return err
+		}
+	}
+	if op != "sender-unassign" {
+		if owner == customer {
+			// A migrated inbound-only owner may need outbound access restored.
+			_, err = tx.Exec(ctx, `UPDATE customer_senders SET enabled=true WHERE sender_id=$1 AND valid_until IS NULL`, sender)
+		} else {
+			_, err = tx.Exec(ctx, `INSERT INTO customer_senders(customer_id,sender_id,valid_from) VALUES($1,$2,$3)`, customer, sender, boundary)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO admin_audit(operation,object_id) VALUES($1,$2)`, op, sender); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 func (s *Store) statusRecheck(ctx context.Context, id string) error {
 	tx, e := s.pool.Begin(ctx)
 	if e != nil {
@@ -92,8 +143,8 @@ func admin(ctx context.Context, s *Store, c Config, args []string) error {
 	keyID := f.String("key", "", "")
 	scopeList := f.String("scopes", "messages:send,messages:read,senders:read,reports:read,inbound:read,account:read", "")
 	expiry := f.String("expires", "", "")
-	inbound := f.Bool("inbound", false, "")
-	inboundSince := f.String("inbound-since", "", "")
+	f.Bool("inbound", true, "accepted for compatibility; assignments include inbound")
+	previous := f.String("from-customer", "", "expected current owner for sender-reassign")
 	message := f.String("message", "", "")
 	if e := f.Parse(args[1:]); e != nil || f.NArg() != 0 {
 		return errors.New("invalid admin arguments")
@@ -175,32 +226,20 @@ func admin(ctx context.Context, s *Store, c Config, args []string) error {
 		}
 		fmt.Println(id)
 		return nil
-	case "sender-assign":
+	case "sender-assign", "sender-unassign", "sender-reassign":
 		if e := needCustomer(); e != nil {
 			return e
 		}
 		if !bounded(*sender, 1, 64) {
 			return errors.New("--sender required")
 		}
-		since := time.Now().UTC()
-		if *inboundSince != "" {
-			v, e := time.Parse(time.RFC3339, *inboundSince)
-			if e != nil || v.After(since) || !*inbound {
-				return errors.New("--inbound-since requires --inbound and a past RFC3339 timestamp")
-			}
-			since = v
+		if cmd == "sender-unassign" {
+			*previous = *customer
 		}
-		err := s.mutation(ctx, cmd, *sender, `INSERT INTO customer_senders(customer_id,sender_id,inbound_enabled,valid_from) VALUES($1,$2,$3,$4) ON CONFLICT(customer_id,sender_id) DO UPDATE SET enabled=true,inbound_enabled=customer_senders.inbound_enabled OR EXCLUDED.inbound_enabled,valid_from=CASE WHEN NOT customer_senders.inbound_enabled AND EXCLUDED.inbound_enabled THEN EXCLUDED.valid_from ELSE customer_senders.valid_from END`, *customer, *sender, *inbound, since)
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "one_sender_owner" {
-			return problem(409, "SENDER_ALREADY_ASSIGNED", "Another customer owns this sender.")
+		if cmd == "sender-reassign" && (!uuidRE.MatchString(*previous) || strings.EqualFold(*previous, *customer)) {
+			return errors.New("sender-reassign requires a distinct --from-customer UUID")
 		}
-		return err
-	case "sender-unassign":
-		if e := needCustomer(); e != nil {
-			return e
-		}
-		return s.mutation(ctx, cmd, *sender, `UPDATE customer_senders SET enabled=false WHERE customer_id=$1 AND sender_id=$2`, *customer, *sender)
+		return s.changeSenderOwner(ctx, cmd, *sender, strings.ToLower(*customer), strings.ToLower(*previous))
 	case "sender-disable", "sender-enable":
 		return s.mutation(ctx, cmd, *sender, `UPDATE senders SET active=$2 WHERE id=$1`, *sender, cmd == "sender-enable")
 	case "sender-list":
@@ -209,7 +248,7 @@ func admin(ctx context.Context, s *Store, c Config, args []string) error {
 		if e := needCustomer(); e != nil {
 			return e
 		}
-		return s.list(ctx, `SELECT sender_id,enabled,inbound_enabled,valid_from FROM customer_senders WHERE customer_id=$1 ORDER BY sender_id`, *customer)
+		return s.list(ctx, `SELECT sender_id,enabled,inbound_enabled,valid_from,valid_until FROM customer_senders WHERE customer_id=$1 ORDER BY sender_id,valid_from,assignment_id`, *customer)
 	case "status-recheck":
 		if !uuidRE.MatchString(*message) {
 			return errors.New("--message UUID required")
