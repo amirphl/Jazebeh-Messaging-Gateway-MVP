@@ -92,7 +92,7 @@ Paths are relative to the base URL. All calls require the customer’s API key.
 | POST `/messages/batch` | `messages:send` | Send `{"messages":[...]}` with one idempotency key and a distinct client message ID per item. Up to 200 items, subject to deployment limits. Validation and acceptance are atomic. |
 | GET `/reports/messages` | `reports:read` | List messages with required RFC3339 `from` (inclusive) and `to` (exclusive). |
 | GET `/reports/summary` | `reports:read` | Use the same time range and a required `granularity` of `day`, `week`, `month`, or `total`. |
-| GET `/inbound-messages` | `inbound:read` | Retrieve incoming SMS for lines assigned to your company for inbound receipt. See the API reference for filters. |
+| GET `/inbound-messages` | `inbound:read` | Retrieve SMS received during any period your company owned the line. Earlier periods remain readable after transfer. |
 | GET `/account/balance`, GET `/account/ledger` | `account:read` | Financial processing is disabled. Authorized calls return HTTP 501. |
 
 For paginated results, pass the returned `next_cursor` as `cursor` on the next request and keep the original filters.

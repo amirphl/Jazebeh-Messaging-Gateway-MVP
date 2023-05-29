@@ -116,7 +116,7 @@ Use one PostgreSQL database, one migration history, ordinary tables to start. UT
 | customers | id UUID PK, name, active, created_at |
 | api_keys | id, customer_id FK, key lookup prefix, HMAC/SHA-256 digest of high-entropy secret, scopes text[], active, expires_at, created_at; unique lookup prefix |
 | senders | sender_id text PK, service_number text, label, active, channel=sms; provider_id=candoo; unique provider account + service_number |
-| customer_senders | customer_id + sender_id PK; enabled, inbound_enabled, valid_from/to if reassignment supported |
+| customer_senders | assignment_id PK; customer_id, sender_id, enabled, valid_from, valid_until; non-overlapping periods per sender |
 | send_requests | customer_id, idempotency_key, operation, canonical_hash, request_id, accepted_at, acceptance_response jsonb; unique(customer_id,idempotency_key) |
 | messages | id UUID PK, customer_id, client_message_id, request FK, sender_id, source_number snapshot, recipient, body, type, client_reference, retry_count, validity_seconds, provider_id, provider_customer_id bigint UNIQUE, provider_message_id bigint nullable, status, verification_state, created_at, submitted_at, provider_accepted_at, last_status_at, delivered_at; UNIQUE(customer_id,client_message_id) |
 | message_jobs | message_id + job_kind PK (submit, reconcile, status), due_at, lease_until, claim_token, attempt_count, last_error_code; FK to message |
@@ -125,7 +125,7 @@ Use one PostgreSQL database, one migration history, ordinary tables to start. UT
 | inbound_messages | id UUID, provider account/id, customer_id, sender_id, from_number, message, received_at, imported_at; unique provider account + provider message ID; unmapped rows quarantined, never exposed |
 | inbound_sync_state | provider account, cursor/watermark, last sync, overlap/backfill state |
 
-Store sender and tenant ownership at acceptance; later reassignment must not rewrite history. Inbound delivery must have exactly one authorized owner for a receiving number at a given timestamp. Each service number can have at most one customer with outbound or inbound rights at a time. MVP default: do not reassign inbound numbers automatically; explicitly migrate ownership after establishing a safe watermark. Do not guess ownership of old inbound messages.
+Store sender and tenant ownership at acceptance; later reassignment must not rewrite history. Inbound delivery must have exactly one authorized owner for a receiving number at a given timestamp. Each service number can have at most one customer with outbound or inbound rights at a time. An explicit transfer ends the old period and starts the new period at the same timestamp. Use the provider receipt timestamp to select the period, including for delayed imports. Do not guess ownership of old inbound messages.
 
 Indexes: messages `(customer_id, created_at DESC, id DESC)`, unique `(customer_id,client_message_id)`, provider correlation, provider message ID scoped by account (where non-null); jobs `(job_kind,due_at,message_id)` and lease recovery index; inbound `(customer_id,received_at DESC,id DESC)`; add `(customer_id,sender_id,created_at)` or status/reference indexes only if measured filters justify them. Keep large body and raw response out of indexes. Use keyset pagination. No unnecessary partitioning initially; revisit when measured size/query latency demands it. Never purge idempotency records under keep-everything policy. Do not create a second copy of messages in a queue payload.
 

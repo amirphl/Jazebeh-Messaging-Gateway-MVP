@@ -39,6 +39,8 @@ Swagger UI: `http://127.0.0.1:8080/docs/` or `https://api.jazebeh.ir/docs/` afte
 
 ## 2. Create customers, keys and approved senders
 
+For inbound SMS, follow the [customer setup and inbound verification runbook](docs/inbound-operations.md).
+
 The local admin CLI uses the same binary and database; no public admin routes. Customer IDs are UUIDs; sender IDs are opaque stable strings. The CLI outputs IDs to stdout, and only `key-issue` displays the new plaintext key (once). Never put the key into a URL or commit it to source control.
 
 ```sh
@@ -50,10 +52,10 @@ docker compose exec -T app /app/jazebeh admin key-issue --customer "$CUSTOMER"
 SENDER=$(docker compose exec -T app /app/jazebeh admin sender-create \
   --number 982142750000 --label 'Service line')
 docker compose exec -T app /app/jazebeh admin sender-assign \
-  --customer "$CUSTOMER" --sender "$SENDER" --inbound
+  --customer "$CUSTOMER" --sender "$SENDER"
 ```
 
-By default a key has all six documented scopes. To issue a send-only credential, use `--scopes messages:send`; use `--expires 2027-01-01T00:00:00Z` (or any future RFC3339 timestamp) for optional expiration. Multiple customers and multiple keys per customer are supported. Repeat the commands for the next customer, with their own sender assignments. Each service number can belong to one customer at a time across outbound and inbound use. To transfer an outbound-only sender, run `sender-unassign` for the current customer before assigning the next customer. An inbound-enabled sender stays reserved for its inbound owner after outbound access ends. The `--inbound` flag assigns inbound ownership from now. For first-time assignment only, use `--inbound-since` with an explicitly verified historical ownership timestamp if you need to import historical inbound messages; otherwise older messages are quarantined. Do not use this flag to disclose another customer's old messages.
+By default a key has all six documented scopes. To issue a send-only credential, use `--scopes messages:send`; use `--expires 2027-01-01T00:00:00Z` (or any future RFC3339 timestamp) for optional expiration. Multiple customers and multiple keys per customer are supported. Repeat the commands for the next customer, with their own sender assignments. Every assignment includes inbound receipt. A customer retains access to messages received during each of its ownership periods, including replies imported after transfer. Use `sender-reassign --sender ID --from-customer OLD_UUID --customer NEW_UUID` for an atomic handoff, or `sender-unassign` to leave the line unowned.
 
 Before upgrading a database that allowed shared senders, use this query to identify conflicting owners. Resolve each conflict with the approved owner before migration. The migration stops if any conflicts remain.
 
@@ -74,14 +76,15 @@ Other CLI commands (all after `docker compose exec -T app /app/jazebeh admin`):
 | `key-list` | `--customer UUID`; no plaintext keys |
 | `key-revoke` | `--key KEY_UUID`; blocks subsequent authentication |
 | `sender-list` | List configured sender numbers |
-| `sender-assignments` | `--customer UUID` |
-| `sender-unassign` | `--customer UUID --sender ID`; disables new outbound acceptance, does not reassign inbound ownership |
+| `sender-assignments` | `--customer UUID`; lists each assignment period, including repeated ownership |
+| `sender-reassign` | `--sender ID --from-customer OLD_UUID --customer NEW_UUID`; transfers inbound and outbound ownership at one timestamp |
+| `sender-unassign` | `--customer UUID --sender ID`; ends the current ownership period |
 | `sender-disable`, `sender-enable` | `--sender ID` |
 | `unknown-list` | List unresolved/manual-review message IDs and provider correlation IDs |
 | `status-recheck` | `--message UUID`; schedules status lookup, never resends; safe to retry, active checks continue unchanged |
 | `provider-balance` | Operator-only Candoo account balance lookup (not customer wallet) |
 
-Administrative mutations are recorded in the database audit table. Disabling a customer/key/sender blocks new acceptance and access as applicable; already committed outbound work remains queued. Use `CANDOO_SEND_ENABLED=false` and restart the app to stop initiating new provider submissions. Do not delete accepted rows to cancel a send. No automatic transfer of historical inbound ownership is implemented.
+Administrative mutations are recorded in the database audit table. Disabling a customer/key/sender blocks new acceptance and access as applicable; already committed outbound work remains queued. Use `CANDOO_SEND_ENABLED=false` and restart the app to stop initiating new provider submissions. Do not delete accepted rows to cancel a send.
 
 ## 3. Customer API example
 
