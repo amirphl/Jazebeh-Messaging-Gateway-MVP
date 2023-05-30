@@ -13,6 +13,7 @@ while IFS= read -r line; do
   case "$line" in
     DATABASE_URL=*) printf 'DATABASE_URL=postgres://jazebeh_app:%s@db:5432/jazebeh?sslmode=disable\n' "$pass" ;;
     API_KEY_PEPPER=*) printf 'API_KEY_PEPPER=%s\n' "$pepper" ;;
+    PROVIDER_MASTER_KEY=*) printf 'PROVIDER_MASTER_KEY=%s\n' "$(openssl rand -hex 32)" ;;
     CURSOR_SECRET=*) printf 'CURSOR_SECRET=%s\n' "$cursor" ;;
     *) printf '%s\n' "$line" ;;
   esac
