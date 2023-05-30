@@ -1,13 +1,12 @@
 openapi: 3.1.0
 info:
   title: Jazebeh Messaging Gateway API
-  version: 1.0.0
+  version: 1.1.0
   summary: Unified customer API for sending and tracking messages through Jazebeh.
   description: 'Provider-neutral API for Jazebeh customers. Version 1 supports SMS. A 202 response means Jazebeh
     has durably accepted the request; it does not mean the provider accepted the message or that the handset received
     it. Every send operation requires an Idempotency-Key. Message batches are accepted atomically by Jazebeh; provider
-    submission and delivery outcomes are tracked independently per message. Go MVP profile: finance is disabled.
-    See x-mvp-profile and Account operations.'
+    submission and delivery outcomes are tracked independently per message. Each accepted message is charged immediately.'
   contact:
     name: Jazebeh API Support
     url: https://jazebeh.ir
@@ -39,7 +38,7 @@ paths:
       operationId: createMessage
       summary: Submit one SMS message
       description: Durably accepts one message after authentication, sender validation and idempotency validation.
-        Provider submission is asynchronous. Finance is disabled in this MVP. Requires the messages:send scope.
+        Provider submission is asynchronous. Prepaid billing applies. Requires the messages:send scope.
       x-required-scopes:
       - messages:send
       parameters:
@@ -64,6 +63,8 @@ paths:
                     retry_count: 0
                     validity_period_seconds: 3600
       responses:
+        '402':
+          $ref: '#/components/responses/InsufficientBalance'
         '202':
           description: Message durably accepted by Jazebeh.
           headers:
@@ -103,7 +104,7 @@ paths:
       summary: Submit a batch of SMS messages
       description: Atomically accepts the complete customer batch. If any item is invalid, no item is accepted.
         The Candoo adapter later splits accepted messages into batches of at most 100. Maximum public batch size
-        is 1000 (configurable downward). Finance is disabled.
+        is 1000 (configurable downward). The wallet must cover the entire batch.
       x-required-scopes:
       - messages:send
       parameters:
@@ -130,6 +131,8 @@ paths:
                     body: Your order has shipped.
                     message_type: informational
       responses:
+        '402':
+          $ref: '#/components/responses/InsufficientBalance'
         '202':
           description: All items durably accepted by Jazebeh.
           headers:
@@ -179,7 +182,7 @@ paths:
       - $ref: '#/components/parameters/RequestIdHeader'
       responses:
         '200':
-          description: Message status and verification state; financial_state is a compatibility placeholder.
+          description: Message status and verification state; financial_state is the recorded settlement state.
           content:
             application/json:
               schema:
@@ -270,6 +273,8 @@ paths:
       parameters:
       - $ref: '#/components/parameters/RequestIdHeader'
       responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -280,10 +285,12 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/Unavailable'
-        '501':
-          $ref: '#/components/responses/FinanceDisabled'
-      description: Reserved for the full gateway. Authenticated callers with account:read receive 501 FINANCE_DISABLED
-        in the Go MVP.
+        '200':
+          description: Customer account data in integer TOMAN.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WalletBalance'
   /account/ledger:
     get:
       tags:
@@ -318,10 +325,12 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/Unavailable'
-        '501':
-          $ref: '#/components/responses/FinanceDisabled'
-      description: Reserved for the full gateway. Authenticated callers with account:read receive 501 FINANCE_DISABLED
-        in the Go MVP.
+        '200':
+          description: Customer account data in integer TOMAN.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LedgerPage'
   /reports/messages:
     get:
       tags:
@@ -595,7 +604,7 @@ components:
           schema:
             $ref: '#/components/schemas/Problem'
     InsufficientBalance:
-      description: Available wallet balance cannot cover the full request reservation.
+      description: Available wallet balance cannot cover the full request charge.
       content:
         application/problem+json:
           schema:
@@ -658,12 +667,6 @@ components:
         application/problem+json:
           schema:
             $ref: '#/components/schemas/Problem'
-    FinanceDisabled:
-      description: Financial functionality is not implemented in the Go MVP (code FINANCE_DISABLED).
-      content:
-        application/problem+json:
-          schema:
-            $ref: '#/components/schemas/Problem'
   schemas:
     MessageType:
       type: string
@@ -703,8 +706,8 @@ components:
       - released
       - refunded
       - review
-      description: For Go MVP only, review is a compatibility marker meaning financial processing is disabled; it
-        is not an outstanding review or a charge. Other values are reserved for the full gateway.
+      - unbilled
+      description: Historical messages are unbilled. Review indicates an unresolved outcome.
     DeliveryOptions:
       type: object
       additionalProperties: false
@@ -856,20 +859,23 @@ components:
           $ref: '#/components/schemas/MessageState'
         verification_state:
           $ref: '#/components/schemas/VerificationState'
+        charge_entry_id:
+          type: string
+          format: uuid
+        status_finalized_at:
+          type: string
+          format: date-time
         financial_state:
           $ref: '#/components/schemas/FinancialState'
         reserved_amount_toman:
           type: integer
           format: int64
-          description: Not computed in the Go MVP; omitted, not zero.
         charged_amount_toman:
           type: integer
           format: int64
-          description: Not computed in the Go MVP; omitted, not zero.
         refunded_amount_toman:
           type: integer
           format: int64
-          description: Not computed in the Go MVP; omitted, not zero.
         created_at:
           type: string
           format: date-time
@@ -1003,6 +1009,17 @@ components:
         created_at:
           type: string
           format: date-time
+        balance_before_toman:
+          type: integer
+          format: int64
+        balance_after_toman:
+          type: integer
+          format: int64
+        original_entry_id:
+          type: string
+          format: uuid
+        status:
+          type: string
     LedgerPage:
       type: object
       required:
@@ -1051,20 +1068,23 @@ components:
           $ref: '#/components/schemas/MessageType'
         status:
           $ref: '#/components/schemas/MessageState'
+        charge_entry_id:
+          type: string
+          format: uuid
+        status_finalized_at:
+          type: string
+          format: date-time
         financial_state:
           $ref: '#/components/schemas/FinancialState'
         reserved_amount_toman:
           type: integer
           format: int64
-          description: Not computed in the Go MVP; omitted, not zero.
         charged_amount_toman:
           type: integer
           format: int64
-          description: Not computed in the Go MVP; omitted, not zero.
         refunded_amount_toman:
           type: integer
           format: int64
-          description: Not computed in the Go MVP; omitted, not zero.
         provider_id:
           type:
           - string
@@ -1112,11 +1132,31 @@ components:
         charged_amount_toman:
           type: integer
           format: int64
-          description: Not computed in the Go MVP; omitted, not zero.
         refunded_amount_toman:
           type: integer
           format: int64
-          description: Not computed in the Go MVP; omitted, not zero.
+        provider_submitted:
+          type: integer
+          format: int64
+        provider_accepted:
+          type: integer
+          format: int64
+        manual_review:
+          type: integer
+          format: int64
+        finalized:
+          type: integer
+          format: int64
+        outstanding:
+          type: integer
+          format: int64
+        net_amount_toman:
+          type: integer
+          format: int64
+        delivery_percentage:
+          type: [number, 'null']
+        failure_percentage:
+          type: [number, 'null']
     MessageSummaryReport:
       type: object
       required:
@@ -1134,7 +1174,7 @@ components:
         currency:
           type: string
           const: TOMAN
-          description: Compatibility field only in the Go MVP; no amounts are calculated.
+          description: Integer TOMAN.
         buckets:
           type: array
           items:
@@ -1210,8 +1250,3 @@ components:
                 type: string
               message:
                 type: string
-x-mvp-profile:
-  finance_enabled: false
-  financial_state_placeholder: review
-  account_endpoints_status: 501
-  archive_enabled: false
