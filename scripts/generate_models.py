@@ -27,6 +27,7 @@ value_fields={('SendMessageRequest','message_type'),('SendMessageRequest','deliv
 value_fields|={('SummaryBucket',k) for k in ['delivered','failed','blacklisted','rejected','pending']}
 explicit_nulls={('MessageDetail',k) for k in ['client_reference','submitted_at','provider_accepted_at','last_status_at','delivered_at']}
 explicit_nulls|={('MessageReportItem','client_reference'),('MessageReportPage','next_cursor'),('InboundMessagePage','next_cursor'),('LedgerPage','next_cursor')}
+explicit_nulls|={('SummaryBucket',k) for k in ['delivery_percentage','failure_percentage']}
 def gname(k):
  return ''.join({'id':'ID','ids':'IDs','url':'URL','uuid':'UUID','api':'API'}.get(w,w[:1].upper()+w[1:]) for w in k.split('_'))
 def typ(node):
@@ -40,6 +41,7 @@ def typ(node):
   assert len(t)==2 and 'null' in t,node
   t=next(x for x in t if x!='null');nullable=True
  if t=='string':return ('time.Time' if node.get('format')=='date-time' else 'string'),nullable
+ if t=='number':return 'float64',nullable
  if t=='integer':return ('int64' if node.get('format')=='int64' else 'int'),nullable
  if t=='boolean':return 'bool',nullable
  if t=='array':return '[]'+typ(node['items'])[0],nullable
