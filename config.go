@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/hex"
 	"fmt"
 	"net/url"
@@ -11,6 +12,8 @@ import (
 )
 
 type Config struct {
+	MasterKey                                                                                                                                                                                   []byte
+	RetryInitial, RetryMax, PendingInterval, FinalMargin                                                                                                                                        time.Duration
 	HTTPConcurrency                                                                                                                                                                             int
 	CorrelationStart                                                                                                                                                                            int64
 	MaxDatabaseBytes                                                                                                                                                                            int64
@@ -76,6 +79,15 @@ func loadConfig() (c Config, err error) {
 	c.CursorKey = secret("CURSOR_SECRET")
 	c.BaseURL = strings.TrimRight(str("CANDOO_BASE_URL", "https://api.candoosms.com"), "/")
 	c.ProviderKey = str("CANDOO_API_KEY", "")
+	if c.ProviderKey != "" || str("PROVIDER_MASTER_KEY", "") != "" {
+		c.MasterKey = secret("PROVIDER_MASTER_KEY")
+		if bytes.Equal(c.MasterKey, c.Pepper) || bytes.Equal(c.MasterKey, c.CursorKey) {
+			panic("PROVIDER_MASTER_KEY must be independent")
+		}
+		if len(c.MasterKey) != 32 {
+			panic("PROVIDER_MASTER_KEY must be 32 bytes")
+		}
+	}
 	c.AllowHTTP = boolean("ALLOW_INSECURE_PROVIDER_HTTP", false)
 	u, e := url.Parse(c.BaseURL)
 	if e != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" || (u.Scheme != "https" && !(c.AllowHTTP && u.Scheme == "http")) {
@@ -98,7 +110,10 @@ func loadConfig() (c Config, err error) {
 	if c.InboundEnabled && c.InboundRate == 0 {
 		panic("CANDOO_INBOUND_REQUESTS_PER_SECOND")
 	}
-	if (c.SendEnabled || c.StatusEnabled || c.InboundEnabled) && c.ProviderKey == "" {
+	if (c.SendEnabled || c.StatusEnabled) && len(c.MasterKey) != 32 {
+		panic("PROVIDER_MASTER_KEY")
+	}
+	if c.InboundEnabled && c.ProviderKey == "" {
 		panic("CANDOO_API_KEY")
 	}
 	c.ArchiveCustomerPath = str("CANDOO_ARCHIVE_CUSTOMER_PATH", "")
@@ -144,11 +159,18 @@ func loadConfig() (c Config, err error) {
 	if c.Lease < 3*c.HTTPTimeout+5*time.Second {
 		panic("JOB_LEASE must exceed 3 HTTP timeouts + 5s")
 	}
-	c.VerifyAfter = dur("VERIFY_AFTER", time.Hour, 15*time.Minute, 2*time.Hour)
+	c.VerifyAfter = dur("CANDOO_STATUS_INITIAL_DELAY", 18*time.Hour, time.Second, 24*time.Hour)
 	c.InboundPoll = dur("INBOUND_POLL_INTERVAL", time.Minute, time.Second, time.Hour)
 	c.InboundOverlap = dur("INBOUND_OVERLAP", 24*time.Hour, time.Minute, 7*24*time.Hour)
 	c.InboundWindow = dur("INBOUND_WINDOW", time.Hour, time.Minute, 24*time.Hour)
-	c.UnknownAfter = dur("UNKNOWN_REVIEW_AFTER", 24*time.Hour, time.Hour, 30*24*time.Hour)
+	c.UnknownAfter = dur("CANDOO_STATUS_RETENTION", 24*time.Hour, time.Minute, 24*time.Hour)
+	c.RetryInitial = dur("CANDOO_STATUS_RETRY_INITIAL", time.Minute, time.Second, time.Hour)
+	c.RetryMax = dur("CANDOO_STATUS_RETRY_MAX", 30*time.Minute, time.Second, 6*time.Hour)
+	c.PendingInterval = dur("CANDOO_STATUS_PENDING_INTERVAL", 15*time.Minute, time.Second, 6*time.Hour)
+	c.FinalMargin = dur("CANDOO_STATUS_FINAL_MARGIN", 5*time.Minute, time.Second, time.Hour)
+	if c.VerifyAfter+c.FinalMargin >= c.UnknownAfter || c.RetryInitial > c.RetryMax {
+		panic("invalid status retry window")
+	}
 	start := str("INBOUND_START_AT", "")
 	if start != "" {
 		c.InboundStart, e = time.Parse(time.RFC3339, start)
