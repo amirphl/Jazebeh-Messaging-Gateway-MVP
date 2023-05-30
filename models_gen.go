@@ -51,6 +51,8 @@ type Detail struct {
 	Type                string     `json:"message_type"`
 	Status              string     `json:"status"`
 	Verification        string     `json:"verification_state"`
+	ChargeEntryID       *string    `json:"charge_entry_id,omitempty"`
+	StatusFinalizedAt   *time.Time `json:"status_finalized_at,omitempty"`
 	Financial           string     `json:"financial_state"`
 	ReservedAmountToman *int64     `json:"reserved_amount_toman,omitempty"`
 	ChargedAmountToman  *int64     `json:"charged_amount_toman,omitempty"`
@@ -91,13 +93,17 @@ type WalletBalance struct {
 }
 
 type LedgerEntry struct {
-	EntryID     string    `json:"entry_id"`
-	JournalID   string    `json:"journal_id"`
-	Operation   string    `json:"operation"`
-	AmountToman int64     `json:"amount_toman"`
-	Currency    string    `json:"currency"`
-	Reference   *string   `json:"reference,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
+	EntryID            string    `json:"entry_id"`
+	JournalID          string    `json:"journal_id"`
+	Operation          string    `json:"operation"`
+	AmountToman        int64     `json:"amount_toman"`
+	Currency           string    `json:"currency"`
+	Reference          *string   `json:"reference,omitempty"`
+	CreatedAt          time.Time `json:"created_at"`
+	BalanceBeforeToman *int64    `json:"balance_before_toman,omitempty"`
+	BalanceAfterToman  *int64    `json:"balance_after_toman,omitempty"`
+	OriginalEntryID    *string   `json:"original_entry_id,omitempty"`
+	Status             *string   `json:"status,omitempty"`
 }
 
 type LedgerPage struct {
@@ -106,20 +112,22 @@ type LedgerPage struct {
 }
 
 type ReportItem struct {
-	ID                  string    `json:"message_id"`
-	ClientID            string    `json:"client_message_id"`
-	Reference           *string   `json:"client_reference"`
-	Created             time.Time `json:"created_at"`
-	Sender              string    `json:"sender_id"`
-	Recipient           string    `json:"recipient"`
-	Body                *string   `json:"body,omitempty"`
-	Type                string    `json:"message_type"`
-	Status              string    `json:"status"`
-	Financial           string    `json:"financial_state"`
-	ReservedAmountToman *int64    `json:"reserved_amount_toman,omitempty"`
-	ChargedAmountToman  *int64    `json:"charged_amount_toman,omitempty"`
-	RefundedAmountToman *int64    `json:"refunded_amount_toman,omitempty"`
-	Provider            string    `json:"provider_id"`
+	ID                  string     `json:"message_id"`
+	ClientID            string     `json:"client_message_id"`
+	Reference           *string    `json:"client_reference"`
+	Created             time.Time  `json:"created_at"`
+	Sender              string     `json:"sender_id"`
+	Recipient           string     `json:"recipient"`
+	Body                *string    `json:"body,omitempty"`
+	Type                string     `json:"message_type"`
+	Status              string     `json:"status"`
+	ChargeEntryID       *string    `json:"charge_entry_id,omitempty"`
+	StatusFinalizedAt   *time.Time `json:"status_finalized_at,omitempty"`
+	Financial           string     `json:"financial_state"`
+	ReservedAmountToman *int64     `json:"reserved_amount_toman,omitempty"`
+	ChargedAmountToman  *int64     `json:"charged_amount_toman,omitempty"`
+	RefundedAmountToman *int64     `json:"refunded_amount_toman,omitempty"`
+	Provider            string     `json:"provider_id"`
 }
 
 type MessageReportPage struct {
@@ -137,6 +145,14 @@ type SummaryBucket struct {
 	Pending             int64     `json:"pending"`
 	ChargedAmountToman  *int64    `json:"charged_amount_toman,omitempty"`
 	RefundedAmountToman *int64    `json:"refunded_amount_toman,omitempty"`
+	ProviderSubmitted   *int64    `json:"provider_submitted,omitempty"`
+	ProviderAccepted    *int64    `json:"provider_accepted,omitempty"`
+	ManualReview        *int64    `json:"manual_review,omitempty"`
+	Finalized           *int64    `json:"finalized,omitempty"`
+	Outstanding         *int64    `json:"outstanding,omitempty"`
+	NetAmountToman      *int64    `json:"net_amount_toman,omitempty"`
+	DeliveryPercentage  *float64  `json:"delivery_percentage"`
+	FailurePercentage   *float64  `json:"failure_percentage"`
 }
 
 type Summary struct {
