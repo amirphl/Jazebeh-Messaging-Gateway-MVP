@@ -89,11 +89,11 @@ func (s *Store) statusRecheck(ctx context.Context, id string) error {
 	}
 	defer rollback(tx)
 	var eligible bool
-	if e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE id=$1 AND submitted_at IS NOT NULL AND status NOT IN ('accepted','queued','submitting'))`, id).Scan(&eligible); e != nil {
+	if e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE id=$1 AND submitted_at IS NOT NULL AND status_deadline_at>now() AND status NOT IN ('accepted','queued','submitting'))`, id).Scan(&eligible); e != nil {
 		return e
 	}
 	if !eligible {
-		return problem(409, "STATUS_RECHECK_UNAVAILABLE", "Message is missing, unsubmitted, or currently submitting.")
+		return problem(409, "STATUS_RECHECK_UNAVAILABLE", "Message is outside the active lookup window or has not been submitted.")
 	}
 	if _, e = tx.Exec(ctx, `INSERT INTO message_jobs(message_id,kind,due_at) VALUES($1,'status',now()) ON CONFLICT(message_id) DO NOTHING`, id); e != nil {
 		return e
@@ -132,9 +132,17 @@ func admin(ctx context.Context, s *Store, c Config, args []string) error {
 	if len(args) == 0 {
 		return errors.New("see README for admin commands")
 	}
+	if err := s.checkMaster(ctx, nil, false); err != nil {
+		return err
+	}
 	cmd := args[0]
 	f := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	f.SetOutput(io.Discard)
+	actor := f.String("actor", "", "")
+	reason := f.String("reason", "", "")
+	idem := f.String("idempotency-key", "", "")
+	original := f.String("original-entry", "", "")
+	amount := f.Int64("amount", 0, "TOMAN")
 	customer := f.String("customer", "", "")
 	name := f.String("name", "", "")
 	sender := f.String("sender", "", "")
@@ -155,7 +163,22 @@ func admin(ctx context.Context, s *Store, c Config, args []string) error {
 		}
 		return nil
 	}
+	if strings.HasPrefix(cmd, "provider-key-") {
+		return s.manageCredential(ctx, cmd, *keyID, *label, *customer, *previous, *actor)
+	}
 	switch cmd {
+	case "customer-price-set", "wallet-adjust", "wallet-topup":
+		return s.financialCommand(ctx, cmd, *customer, *actor, *reason, *idem, *original, *amount)
+	case "customer-price-show":
+		return s.list(ctx, `SELECT unit_price_toman,effective_from FROM customer_message_prices WHERE customer_id=$1 AND effective_until IS NULL`, *customer)
+	case "wallet-balance":
+		return s.list(ctx, `SELECT balance_toman,updated_at FROM customer_wallets WHERE customer_id=$1`, *customer)
+	case "wallet-ledger":
+		return s.list(ctx, `SELECT * FROM wallet_ledger WHERE customer_id=$1 ORDER BY sequence DESC`, *customer)
+	case "wallet-reconcile":
+		return s.reconcile(ctx)
+	case "message-review":
+		return s.list(ctx, `SELECT m.id,m.customer_id,m.status,m.verification_state,m.financial_state,m.finalization_reason,a.charge_entry_id,a.amount_toman,h.observed_at,h.provider_code,h.normalized_state FROM messages m LEFT JOIN message_charges a ON a.message_id=m.id LEFT JOIN status_history h ON h.message_id=m.id WHERE m.id=$1 ORDER BY h.id`, *message)
 	case "customer-create":
 		if !bounded(*name, 1, 128) {
 			return errors.New("--name required")
@@ -257,10 +280,22 @@ func admin(ctx context.Context, s *Store, c Config, args []string) error {
 	case "unknown-list":
 		return s.list(ctx, `SELECT id::text,customer_id::text,provider_customer_id,status,created_at,submitted_at FROM messages WHERE status IN ('submission_unknown','manual_review') OR verification_state='manual_review' ORDER BY created_at LIMIT 1000`)
 	case "provider-balance":
-		if c.ProviderKey == "" {
-			return errors.New("CANDOO_API_KEY missing")
+		client := newCandoo(c)
+		defer client.client.CloseIdleConnections()
+		if *keyID != "" {
+			var version string
+			if err := s.pool.QueryRow(ctx, `SELECT id::text FROM provider_versions WHERE credential_id=$1 AND retired_at IS NULL`, *keyID).Scan(&version); err != nil {
+				return err
+			}
+			var err error
+			client, err = s.providerVersion(ctx, client, version)
+			if err != nil {
+				return err
+			}
+		} else if c.ProviderKey == "" {
+			return errors.New("CANDOO_API_KEY or --key required")
 		}
-		v, e := newCandoo(c).balance(ctx)
+		v, e := client.balance(ctx)
 		if e != nil {
 			return e
 		}
