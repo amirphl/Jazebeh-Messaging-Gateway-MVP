@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"log/slog"
 	"math/rand"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,7 +21,29 @@ func (s *Store) claim(ctx context.Context, submit bool, n int) ([]Job, error) {
 		kinds = []string{"submit"}
 	}
 	token := uuid()
-	rows, e := s.pool.Query(ctx, `WITH picked AS (SELECT j.message_id FROM message_jobs j JOIN messages m ON m.id=j.message_id WHERE j.kind=ANY($1::text[]) AND j.due_at<=now() AND (j.lease_until IS NULL OR j.lease_until<=now()) AND (j.kind<>'submit' OR (m.status IN ('accepted','queued') AND (m.validity_seconds=0 OR m.created_at+m.validity_seconds*interval '1 second'>now()))) ORDER BY j.due_at,j.message_id LIMIT $2 FOR UPDATE OF j SKIP LOCKED), claimed AS (UPDATE message_jobs j SET lease_until=now()+$3::bigint*interval '1 millisecond',claim_token=$4 FROM picked p WHERE j.message_id=p.message_id RETURNING j.*) SELECT m.id::text,c.kind,m.source_number,m.recipient,m.body,m.message_type,m.provider_customer_id,m.provider_message_id,m.retry_count,m.validity_seconds,c.attempts,m.status,m.verification_state,m.submitted_at,m.created_at FROM claimed c JOIN messages m ON m.id=c.message_id`, kinds, n, s.cfg.Lease.Milliseconds(), token)
+	rows, e := s.pool.Query(ctx, `WITH picked AS (
+ SELECT j.message_id FROM message_jobs j JOIN messages m ON m.id=j.message_id
+ LEFT JOIN customer_routes r ON j.kind='submit' AND r.customer_id=m.customer_id
+ WHERE j.kind=ANY($1::text[]) AND j.due_at<=now() AND (j.lease_until IS NULL OR j.lease_until<=now())
+ AND (j.kind<>'submit' OR (r.enabled AND m.status IN ('accepted','queued')
+ AND (m.validity_seconds=0 OR m.created_at+m.validity_seconds*interval '1 second'>now())))
+ AND (j.kind<>'submit' AND m.status_deadline_at<=now() OR NOT EXISTS (
+   SELECT FROM provider_cooldowns b WHERE b.blocked_until>now()
+   AND b.version_id=CASE WHEN j.kind='submit' THEN r.version_id ELSE m.version_id END
+   AND b.operation=CASE WHEN j.kind='submit' THEN 'submit' ELSE 'status' END))
+ ORDER BY CASE WHEN j.kind<>'submit' THEN m.status_deadline_at END,j.due_at,j.message_id
+ LIMIT $2 FOR UPDATE OF j SKIP LOCKED
+ ), claimed AS (
+ UPDATE message_jobs j SET lease_until=now()+$3::bigint*interval '1 millisecond',claim_token=$4
+ FROM picked p WHERE j.message_id=p.message_id RETURNING j.*
+ )
+ SELECT m.id::text,c.kind,m.source_number,m.recipient,m.body,m.message_type,m.provider_customer_id,
+ m.provider_message_id,m.retry_count,m.validity_seconds,c.attempts,m.status,m.verification_state,
+ m.submitted_at,m.created_at,m.customer_id::text,
+ coalesce((CASE WHEN c.kind='submit' THEN r.version_id ELSE m.version_id END)::text,''),
+ m.status_deadline_at,c.status_attempts,c.lease_until
+ FROM claimed c JOIN messages m ON m.id=c.message_id
+ LEFT JOIN customer_routes r ON c.kind='submit' AND r.customer_id=m.customer_id`, kinds, n, s.cfg.Lease.Milliseconds(), token)
 	if e != nil {
 		return nil, e
 	}
@@ -28,7 +51,7 @@ func (s *Store) claim(ctx context.Context, submit bool, n int) ([]Job, error) {
 	out := []Job{}
 	for rows.Next() {
 		j := Job{Token: token}
-		if e = rows.Scan(&j.ID, &j.Kind, &j.Source, &j.Recipient, &j.Body, &j.Type, &j.Correlation, &j.ProviderID, &j.Retry, &j.Validity, &j.Attempts, &j.Status, &j.Verification, &j.Submitted, &j.Created); e != nil {
+		if e = rows.Scan(&j.ID, &j.Kind, &j.Source, &j.Recipient, &j.Body, &j.Type, &j.Correlation, &j.ProviderID, &j.Retry, &j.Validity, &j.Attempts, &j.Status, &j.Verification, &j.Submitted, &j.Created, &j.Customer, &j.Version, &j.Deadline, &j.StatusAttempts, &j.LeaseUntil); e != nil {
 			return nil, e
 		}
 		out = append(out, j)
@@ -44,17 +67,19 @@ func (s *Store) recoverSubmissions(ctx context.Context) error {
 	return e
 }
 func (s *Store) expireSubmissions(ctx context.Context) error {
-	_, e := s.pool.Exec(ctx, `WITH expired AS (
-	  UPDATE messages m SET status='failed',verification_state='manual_review',last_status_at=now()
-	  FROM message_jobs j
-	  WHERE j.message_id=m.id AND j.kind='submit' AND m.status IN ('accepted','queued')
+	_, e := s.pool.Exec(ctx, `WITH picked AS (SELECT j.message_id FROM message_jobs j JOIN messages m ON m.id=j.message_id
+ WHERE j.kind='submit' AND m.status IN ('accepted','queued') AND m.validity_seconds>0
+ AND m.created_at+m.validity_seconds*interval '1 second'<=now() ORDER BY m.customer_id,m.id LIMIT 500 FOR UPDATE OF j SKIP LOCKED),expired AS (
+	  UPDATE messages m SET status='failed',verification_state='verified',finalization_reason='expired_unsent',last_status_at=now()
+	  FROM picked j
+	  WHERE j.message_id=m.id AND m.status IN ('accepted','queued')
 	    AND m.validity_seconds>0 AND m.created_at+m.validity_seconds*interval '1 second'<=now()
 	  RETURNING m.id
 	 ), removed AS (
 	  DELETE FROM message_jobs j USING expired e WHERE j.message_id=e.id RETURNING j.message_id
 	 )
 	 INSERT INTO status_history(message_id,normalized_state,verification_state)
-	 SELECT message_id,'failed','manual_review' FROM removed`)
+	 SELECT message_id,'failed','verified' FROM removed`)
 	return e
 }
 func (session *gatewaySession) markSubmitting(ctx context.Context, jobs []Job, leaseMargin time.Duration) (map[string]string, error) {
@@ -65,14 +90,30 @@ func (session *gatewaySession) markSubmitting(ctx context.Context, jobs []Job, l
 	for _, j := range jobs {
 		ids = append(ids, uuidValue(j.ID))
 	}
-	// One SQL statement, one durable commit before any provider I/O.
+	// Serialize the dispatch decision with customer assignment and credential changes.
 	session.mu.Lock()
 	defer session.mu.Unlock()
-	rows, e := session.conn.Query(ctx, `WITH claimed AS (
-  UPDATE message_jobs SET attempts=attempts+1 WHERE message_id=ANY($1::uuid[]) AND claim_token=$2 AND kind='submit' AND lease_until>now()+$3::bigint*interval '1 millisecond' RETURNING message_id
+	tx, e := session.conn.Begin(ctx)
+	if e != nil {
+		return nil, e
+	}
+	defer rollback(tx)
+	if _, e = tx.Exec(ctx, `SELECT c.id FROM customers c JOIN messages m ON m.customer_id=c.id WHERE m.id=ANY($1::uuid[]) ORDER BY c.id FOR SHARE OF c`, ids); e != nil {
+		return nil, e
+	}
+	if _, e = tx.Exec(ctx, `SELECT k.id FROM provider_credentials k JOIN customer_routes r ON k.id=r.credential_id JOIN messages m ON m.customer_id=r.customer_id WHERE m.id=ANY($1::uuid[]) ORDER BY k.id FOR SHARE OF k`, ids); e != nil {
+		return nil, e
+	}
+	rows, e := tx.Query(ctx, `WITH claimed AS (
+  UPDATE message_jobs j SET attempts=attempts+1 FROM messages m JOIN customer_routes r ON r.customer_id=m.customer_id
+ WHERE j.message_id=m.id AND j.message_id=ANY($1::uuid[]) AND j.claim_token=$2 AND j.kind='submit'
+ AND j.lease_until>now()+$3::bigint*interval '1 millisecond' AND r.enabled AND r.version_id=nullif($5,'')::uuid
+ AND NOT EXISTS (SELECT FROM provider_cooldowns WHERE version_id=r.version_id AND operation='submit' AND blocked_until>now())
+ RETURNING j.message_id,r.version_id,r.credential_id
  ), marked AS (
-  UPDATE messages m SET status='submitting',submitted_at=now() FROM claimed c WHERE m.id=c.message_id AND m.status IN ('accepted','queued') AND (m.validity_seconds=0 OR m.created_at+m.validity_seconds*interval '1 second'>now()) RETURNING m.id
- ) INSERT INTO submission_attempts(id,message_id,batch_id) SELECT gen_random_uuid(),id,$4 FROM marked RETURNING message_id::text,id::text`, ids, jobs[0].Token, leaseMargin.Milliseconds(), uuid())
+  UPDATE messages m SET status='submitting',submitted_at=now(),version_id=c.version_id,credential_id=c.credential_id,
+ status_deadline_at=now()+$6::bigint*interval '1 millisecond' FROM claimed c WHERE m.id=c.message_id AND m.status IN ('accepted','queued') AND (m.validity_seconds=0 OR m.created_at+m.validity_seconds*interval '1 second'>now()) RETURNING m.id,m.version_id
+ ) INSERT INTO submission_attempts(id,message_id,batch_id,version_id) SELECT gen_random_uuid(),id,$4,version_id FROM marked RETURNING message_id::text,id::text`, ids, jobs[0].Token, leaseMargin.Milliseconds(), uuid(), jobs[0].Version, session.retention.Milliseconds())
 	if e != nil {
 		return nil, e
 	}
@@ -88,7 +129,7 @@ func (session *gatewaySession) markSubmitting(ctx context.Context, jobs []Job, l
 	if e = rows.Err(); e != nil {
 		return nil, e
 	}
-	return out, nil
+	return out, tx.Commit(ctx)
 }
 func backoff(attempt int) time.Duration {
 	if attempt > 8 {
@@ -124,8 +165,9 @@ func (s *Store) finishSubmitTx(ctx context.Context, tx pgx.Tx, j Job, attempt st
 		switch o.Status {
 		case "ACCEPTED":
 			status, kind, outcome = "provider_accepted", "status", "accepted"
+			delay = s.cfg.VerifyAfter
 		case "REJECTED":
-			status, kind, outcome = "provider_rejected", "status", "rejected"
+			status, kind, outcome, verify = "provider_rejected", "", "rejected", "verified"
 		}
 	} else if r.SafeRetry {
 		outcome = "not_transmitted"
@@ -133,14 +175,16 @@ func (s *Store) finishSubmitTx(ctx context.Context, tx pgx.Tx, j Job, attempt st
 			status, kind = "queued", "submit"
 			delay = backoff(j.Attempts + 1)
 		} else {
-			status, kind, verify = "manual_review", "", "manual_review"
+			status, kind, verify = "failed", "", "verified"
 			reason = "SAFE_RETRY_EXHAUSTED"
 		}
 	}
 	if reason == "" && outcome == "ambiguous" {
 		reason = "MISSING_OR_AMBIGUOUS_RESULT"
 	}
-	if _, e = tx.Exec(ctx, `UPDATE messages SET status=$2,verification_state=$3,provider_message_id=COALESCE($4::bigint,provider_message_id),provider_accepted_at=CASE WHEN $2='provider_accepted' THEN now() ELSE provider_accepted_at END,last_status_at=CASE WHEN $5 THEN now() ELSE last_status_at END WHERE id=$1`, j.ID, status, verify, mid, found && o.Valid); e != nil {
+	if _, e = tx.Exec(ctx, `UPDATE messages SET status=$2,verification_state=$3,
+ submitted_at=CASE WHEN $6 THEN NULL ELSE submitted_at END,status_deadline_at=CASE WHEN $6 THEN NULL ELSE status_deadline_at END,
+ finalization_reason=CASE WHEN $6 AND $2='failed' THEN 'safe_retry_exhausted' END,provider_message_id=COALESCE($4::bigint,provider_message_id),provider_accepted_at=CASE WHEN $2='provider_accepted' THEN now() ELSE provider_accepted_at END,last_status_at=CASE WHEN $5 THEN now() ELSE last_status_at END WHERE id=$1`, j.ID, status, verify, mid, found && o.Valid, outcome == "not_transmitted"); e != nil {
 		return e
 	}
 	if _, e = tx.Exec(ctx, `UPDATE submission_attempts SET completed_at=now(),outcome=$2,provider_code=$3 WHERE id=$1`, attempt, outcome, code); e != nil {
@@ -152,7 +196,7 @@ func (s *Store) finishSubmitTx(ctx context.Context, tx pgx.Tx, j Job, attempt st
 	if kind == "" {
 		_, e = tx.Exec(ctx, `DELETE FROM message_jobs WHERE message_id=$1`, j.ID)
 	} else {
-		_, e = tx.Exec(ctx, `UPDATE message_jobs SET kind=$2,due_at=now()+$3::bigint*interval '1 millisecond',lease_until=NULL,claim_token=NULL,last_error_code=$4 WHERE message_id=$1`, j.ID, kind, delay.Milliseconds(), reason)
+		_, e = tx.Exec(ctx, `UPDATE message_jobs SET kind=$2,due_at=(CASE WHEN $2='status' THEN (SELECT submitted_at FROM messages WHERE id=$1) ELSE now() END)+$3::bigint*interval '1 millisecond',lease_until=NULL,claim_token=NULL,last_error_code=$4 WHERE message_id=$1`, j.ID, kind, delay.Milliseconds(), reason)
 	}
 	if e != nil {
 		return e
@@ -160,11 +204,15 @@ func (s *Store) finishSubmitTx(ctx context.Context, tx pgx.Tx, j Job, attempt st
 	return nil
 }
 func (s *Store) finishSubmissions(ctx context.Context, jobs []Job, attempts map[string]string, r SubmitResult) error {
+	return retryTransaction(ctx, func() error { return s.finishSubmissionBatch(ctx, jobs, attempts, r) })
+}
+func (s *Store) finishSubmissionBatch(ctx context.Context, jobs []Job, attempts map[string]string, r SubmitResult) error {
 	tx, e := s.pool.Begin(ctx)
 	if e != nil {
 		return e
 	}
 	defer rollback(tx)
+	sort.Slice(jobs, func(i, k int) bool { return jobs[i].Customer < jobs[k].Customer })
 	for _, j := range jobs {
 		if a, ok := attempts[j.ID]; ok {
 			// A provider ID collision must roll back only this result.
@@ -196,20 +244,85 @@ func (s *Store) finishStatus(ctx context.Context, j Job, o Observation) error {
 }
 
 func (s *Store) persistStatus(ctx context.Context, j Job, o Observation) error {
-	tx, e := s.pool.Begin(ctx)
-	if e != nil {
-		return e
+	return retryTransaction(ctx, func() error {
+		return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error { return s.statusTx(ctx, tx, j, o) })
+	})
+}
+
+// Bound the time a busy wallet is held. If one item fails, retry the group
+// individually so a provider ID collision cannot discard unrelated observations.
+func (s *Store) settleBatch(ctx context.Context, jobs []Job, results map[int64]Observation) {
+	byCustomer := map[string][]Job{}
+	for _, j := range jobs {
+		o := results[j.Correlation]
+		if o.Valid && (o.Correlation != 0 && o.Correlation != j.Correlation || j.ProviderID != nil && o.MessageID > 0 && o.MessageID != *j.ProviderID) {
+			delete(results, j.Correlation)
+		}
+		byCustomer[j.Customer] = append(byCustomer[j.Customer], j)
 	}
-	defer rollback(tx)
+	for _, group := range byCustomer {
+		for len(group) > 0 {
+			n := min(20, len(group))
+			chunk := group[:n]
+			group = group[n:]
+			err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+				for _, j := range chunk {
+					if e := s.statusTx(ctx, tx, j, results[j.Correlation]); e != nil {
+						return e
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				for _, j := range chunk {
+					if e := s.finishStatus(ctx, j, results[j.Correlation]); e != nil {
+						slog.Warn("status persistence failed", "message_id", j.ID)
+					}
+				}
+			}
+		}
+	}
+}
+
+func (s *Store) statusTx(ctx context.Context, tx pgx.Tx, j Job, o Observation) error {
 	var ok bool
-	e = tx.QueryRow(ctx, `SELECT true FROM message_jobs WHERE message_id=$1 AND claim_token=$2 AND kind IN ('status','reconcile') FOR UPDATE`, j.ID, j.Token).Scan(&ok)
+	e := tx.QueryRow(ctx, `SELECT true FROM message_jobs WHERE message_id=$1 AND claim_token=$2 AND kind IN ('status','reconcile') FOR UPDATE`, j.ID, j.Token).Scan(&ok)
 	if errors.Is(e, pgx.ErrNoRows) {
 		return nil
 	}
 	if e != nil {
 		return e
 	}
-	state, verification, delay, done := statusTransition(j, o, time.Now(), s.cfg.VerifyAfter, s.cfg.UnknownAfter)
+	now := time.Now()
+	state, verification, delay, done := statusTransition(j, o, now, s.cfg.VerifyAfter, s.cfg.UnknownAfter)
+	if j.Deadline != nil && !done {
+		remaining := j.Deadline.Sub(now)
+		if remaining <= 0 {
+			state, verification, done = "manual_review", "manual_review", true
+		} else {
+			if _, known := mapStatus(o.Code); !o.Valid || !known {
+				base := min(s.cfg.RetryMax, s.cfg.RetryInitial<<min(j.StatusAttempts, 12))
+				delay = max(time.Second, base*3/4+time.Duration(rand.Int63n(max(1, int64(base/4)))))
+			} else if delay <= 0 {
+				delay = s.cfg.PendingInterval
+			}
+			if remaining > s.cfg.FinalMargin {
+				delay = min(delay, remaining-s.cfg.FinalMargin)
+			} else {
+				delay = min(delay, remaining)
+			}
+		}
+	}
+	reason := ""
+	if verification == "manual_review" {
+		reason = "retention_expired"
+		if j.Verification == "verified" || j.Verification == "manual_review" && terminal(j.Status) {
+			reason = "conflicting_evidence"
+		}
+	}
+	_, known := mapStatus(o.Code)
+	unresolved := !o.Valid || !known
+
 	var mid, code any
 	if o.Valid {
 		code = o.Code
@@ -217,7 +330,9 @@ func (s *Store) persistStatus(ctx context.Context, j Job, o Observation) error {
 			mid = o.MessageID
 		}
 	}
-	if _, e = tx.Exec(ctx, `UPDATE messages SET status=$2,verification_state=$3,provider_message_id=COALESCE($4::bigint,provider_message_id),last_status_at=CASE WHEN $5 THEN now() ELSE last_status_at END,provider_accepted_at=CASE WHEN $6 THEN COALESCE(provider_accepted_at,now()) ELSE provider_accepted_at END,delivered_at=CASE WHEN $2='delivered' THEN COALESCE(delivered_at,now()) ELSE delivered_at END WHERE id=$1`, j.ID, state, verification, mid, o.Valid, o.Valid && (o.Code == 0 || o.Code == 1 || o.Code == 2) && state != "manual_review"); e != nil {
+	if _, e = tx.Exec(ctx, `UPDATE messages SET status=$2,verification_state=$3,
+ status_attempts=status_attempts+1,last_sync_at=clock_timestamp(),last_sync_error=CASE WHEN $7 THEN 'STATUS_UNRESOLVED' END,
+ finalization_reason=coalesce(nullif($8,''),finalization_reason),provider_message_id=COALESCE($4::bigint,provider_message_id),last_status_at=CASE WHEN $5 THEN now() ELSE last_status_at END,provider_accepted_at=CASE WHEN $6 THEN COALESCE(provider_accepted_at,now()) ELSE provider_accepted_at END,delivered_at=CASE WHEN $2='delivered' THEN COALESCE(delivered_at,now()) ELSE delivered_at END WHERE id=$1`, j.ID, state, verification, mid, o.Valid, o.Valid && (o.Code == 0 || o.Code == 1 || o.Code == 2) && state != "manual_review", unresolved, reason); e != nil {
 		return e
 	}
 	if o.Valid {
@@ -236,17 +351,15 @@ func (s *Store) persistStatus(ctx context.Context, j Job, o Observation) error {
 		if state == "submission_unknown" || state == "manual_review" {
 			kind = "reconcile"
 		}
-		_, e = tx.Exec(ctx, `UPDATE message_jobs SET kind=$2,due_at=now()+$3::bigint*interval '1 millisecond',claim_token=NULL,lease_until=NULL,last_error_code=$4 WHERE message_id=$1`, j.ID, kind, delay.Milliseconds(), map[bool]string{true: "", false: "STATUS_UNRESOLVED"}[o.Valid])
+		_, e = tx.Exec(ctx, `UPDATE message_jobs SET status_attempts=status_attempts+1,kind=$2,due_at=now()+$3::bigint*interval '1 millisecond',claim_token=NULL,lease_until=NULL,last_error_code=$4 WHERE message_id=$1`, j.ID, kind, delay.Milliseconds(), map[bool]string{true: "STATUS_UNRESOLVED", false: ""}[unresolved])
 	}
 	if e != nil {
 		return e
 	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 type Workers struct {
-	cooldownUntil         atomic.Int64
-	statusCooldownUntil   atomic.Int64
 	store                 *Store
 	provider              Provider
 	cfg                   Config
@@ -283,7 +396,8 @@ func persistCtx() (context.Context, context.CancelFunc) {
 }
 func (w *Workers) start(ctx context.Context, session *gatewaySession) {
 	w.healthy.Store(true)
-	w.launch(ctx, w.maintenance)
+	w.launch(ctx, w.auditLoop)
+	w.launch(ctx, w.queueMaintenance)
 	if w.cfg.SendEnabled {
 		for i := 0; i < w.cfg.SubmitWorkers; i++ {
 			w.launch(ctx, func(ctx context.Context) { w.submitLoop(ctx, session) })
@@ -298,18 +412,28 @@ func (w *Workers) start(ctx context.Context, session *gatewaySession) {
 		w.launch(ctx, w.inboundLoop)
 	}
 }
-func (w *Workers) maintenance(ctx context.Context) {
-	defer w.healthy.Store(false)
+func (w *Workers) queueMaintenance(ctx context.Context) {
 	for ctx.Err() == nil {
 		c, cancel := shortCtx(ctx)
 		e := w.store.recoverSubmissions(c)
 		if e == nil {
 			e = w.store.expireSubmissions(c)
 		}
-		var count int
-		if e == nil {
-			e = w.store.pool.QueryRow(c, `SELECT count(*) FROM (SELECT 1 FROM message_jobs LIMIT $1) q`, w.cfg.MaxPending+1).Scan(&count)
+		cancel()
+		if e != nil {
+			slog.Warn("queue maintenance failed")
 		}
+		if !sleep(ctx, 2*time.Second) {
+			return
+		}
+	}
+}
+func (w *Workers) maintenance(ctx context.Context) {
+	defer w.healthy.Store(false)
+	for ctx.Err() == nil {
+		c, cancel := shortCtx(ctx)
+		var count int
+		e := w.store.pool.QueryRow(c, `SELECT count(*) FROM (SELECT 1 FROM message_jobs LIMIT $1) q`, w.cfg.MaxPending+1).Scan(&count)
 		cancel()
 		var bytes int64
 		if e == nil && w.cfg.MaxDatabaseBytes > 0 {
@@ -319,7 +443,7 @@ func (w *Workers) maintenance(ctx context.Context) {
 		}
 		w.admission.Store(e == nil && count < w.cfg.MaxPending && !w.cfg.AdmissionClosed && (w.cfg.MaxDatabaseBytes == 0 || bytes < w.cfg.MaxDatabaseBytes))
 		if e != nil {
-			slog.Warn("queue maintenance failed")
+			slog.Warn("admission check failed")
 		}
 		if !sleep(ctx, 2*time.Second) {
 			return
@@ -327,27 +451,25 @@ func (w *Workers) maintenance(ctx context.Context) {
 	}
 }
 
-func extendCooldown(target *atomic.Int64, delay time.Duration) {
-	if delay <= 0 {
-		return
-	}
-	until := time.Now().Add(delay).UnixNano()
-	for {
-		old := target.Load()
-		if old >= until || target.CompareAndSwap(old, until) {
-			return
-		}
+// Keep cooldowns across leadership changes. A shorter concurrent error must
+// never shorten an existing Retry-After window.
+func (w *Workers) blockVersion(version, operation string, delay time.Duration) {
+	ctx, cancel := persistCtx()
+	defer cancel()
+	_, err := w.store.pool.Exec(ctx, `INSERT INTO provider_cooldowns(version_id,operation,blocked_until)
+ VALUES($1,$2,clock_timestamp()+$3::bigint*interval '1 millisecond')
+ ON CONFLICT(version_id,operation) DO UPDATE SET blocked_until=greatest(provider_cooldowns.blocked_until,excluded.blocked_until)`, version, operation, delay.Milliseconds())
+	if err != nil {
+		slog.Error("failed to persist provider cooldown", "version_id", version, "operation", operation)
 	}
 }
 
-// Shared cooldown prevents hammering the provider during a systemic outage; it
-// does not convert an ambiguous POST into a retryable submission.
-func (w *Workers) cooldown(r SubmitResult) {
+func (w *Workers) cooldown(version string, r SubmitResult) {
 	if r.ErrorCode == "" {
 		return
 	}
 	delay := 5 * time.Second
-	if r.ErrorCode == "HTTP_401" || r.ErrorCode == "HTTP_400" {
+	if r.ErrorCode == "HTTP_401" || r.ErrorCode == "HTTP_403" || r.ErrorCode == "HTTP_400" {
 		delay = time.Minute
 	} else if r.ErrorCode == "HTTP_429" {
 		delay = 15 * time.Second
@@ -357,18 +479,12 @@ func (w *Workers) cooldown(r SubmitResult) {
 	if r.RetryAfter > delay {
 		delay = r.RetryAfter
 	}
-	extendCooldown(&w.cooldownUntil, delay)
-	slog.Warn("provider submit cooldown", "code", r.ErrorCode, "seconds", int(delay.Seconds()))
+	w.blockVersion(version, "submit", delay)
+	slog.Warn("provider submit cooldown", "version_id", version, "code", r.ErrorCode, "seconds", int(delay.Seconds()))
 }
 func (w *Workers) submitLoop(ctx context.Context, session *gatewaySession) {
 	n := min(w.cfg.ProviderBatch, w.cfg.SendRate)
 	for ctx.Err() == nil {
-		if wait := time.Until(time.Unix(0, w.cooldownUntil.Load())); wait > 0 {
-			if !sleep(ctx, wait) {
-				return
-			}
-			continue
-		}
 		c, cancel := shortCtx(ctx)
 		jobs, e := w.store.claim(c, true, n)
 		cancel()
@@ -381,47 +497,52 @@ func (w *Workers) submitLoop(ctx context.Context, session *gatewaySession) {
 			}
 			continue
 		}
-		permitCtx, cancelPermit := context.WithTimeout(ctx, w.cfg.Lease/3)
-		e = w.send.wait(permitCtx, len(jobs))
-		cancelPermit()
-		if e != nil || time.Now().UnixNano() < w.cooldownUntil.Load() {
-			// No submission was attempted. Leave the claim to expire without
-			// consuming an attempt or scheduling reconciliation.
-			continue
-		}
-		c, cancel = shortCtx(ctx)
-		attempts, e := session.markSubmitting(c, jobs, w.cfg.HTTPTimeout+5*time.Second)
-		cancel()
-		if e != nil {
-			slog.Warn("submission preparation failed")
-			continue
-		}
-		items := []ProviderMessage{}
+		groups := map[string][]Job{}
 		for _, j := range jobs {
-			if _, ok := attempts[j.ID]; ok {
-				items = append(items, ProviderMessage{j.Source, j.Recipient, j.Body, j.Correlation, types[j.Type], j.Retry, j.Validity})
+			groups[j.Version] = append(groups[j.Version], j)
+		}
+		for version, jobs := range groups {
+			client, err := w.routed(ctx, version)
+			if err != nil {
+				slog.Warn("credential unavailable")
+				continue
 			}
+			permitCtx, cancelPermit := context.WithTimeout(ctx, w.cfg.Lease/3)
+			e = w.send.wait(permitCtx, len(jobs))
+			cancelPermit()
+			if e != nil {
+				// No submission was attempted. Leave the claim to expire without
+				// consuming an attempt or scheduling reconciliation.
+				continue
+			}
+			c, cancel = shortCtx(ctx)
+			attempts, e := session.markSubmitting(c, jobs, w.cfg.HTTPTimeout+5*time.Second)
+			cancel()
+			if e != nil {
+				slog.Warn("submission preparation failed")
+				continue
+			}
+			items := []ProviderMessage{}
+			for _, j := range jobs {
+				if _, ok := attempts[j.ID]; ok {
+					items = append(items, ProviderMessage{j.Source, j.Recipient, j.Body, j.Correlation, types[j.Type], j.Retry, j.Validity})
+				}
+			}
+			if len(items) == 0 {
+				continue
+			}
+			r := client.Submit(ctx, items)
+			w.cooldown(version, r)
+			c, cancel = persistCtx()
+			if e = w.store.finishSubmissions(c, jobs, attempts, r); e != nil {
+				slog.Warn("submit batch result persistence failed", "batch_size", len(items))
+			}
+			cancel()
 		}
-		if len(items) == 0 {
-			continue
-		}
-		r := w.provider.Submit(ctx, items)
-		w.cooldown(r)
-		c, cancel = persistCtx()
-		if e = w.store.finishSubmissions(c, jobs, attempts, r); e != nil {
-			slog.Warn("submit batch result persistence failed", "batch_size", len(items))
-		}
-		cancel()
 	}
 }
 func (w *Workers) statusLoop(ctx context.Context) {
 	for ctx.Err() == nil {
-		if wait := time.Until(time.Unix(0, w.statusCooldownUntil.Load())); wait > 0 {
-			if !sleep(ctx, wait) {
-				return
-			}
-			continue
-		}
 		c, cancel := shortCtx(ctx)
 		jobs, e := w.store.claim(c, false, w.cfg.StatusBatch)
 		cancel()
@@ -440,45 +561,27 @@ func (w *Workers) statusLoop(ctx context.Context) {
 		}
 		groups := map[string]*group{}
 		for _, j := range jobs {
-			t := j.Created
-			if j.Submitted != nil {
-				t = *j.Submitted
-			}
-			date := ""
-			by := false
-			if time.Since(t) >= 48*time.Hour {
-				date = t.In(w.cfg.Location).Format("2006-01-02")
-				by = j.ProviderID != nil
-				if !by && w.cfg.ArchiveCustomerPath == "" {
-					c, cancel := persistCtx()
-					_ = w.store.finishStatus(c, j, Observation{})
-					cancel()
-					continue
+			if j.Deadline != nil && !time.Now().Before(*j.Deadline) {
+				if err := w.store.finishStatus(ctx, j, Observation{}); err != nil {
+					slog.Warn("expired status persistence failed")
 				}
+				continue
 			}
-			key := date
-			if by {
-				key += "/id"
-			}
-			g := groups[key]
+			g := groups[j.Version]
 			if g == nil {
-				g = &group{q: StatusQuery{ByMessageID: by, ArchiveDate: date}}
-				groups[key] = g
+				g = &group{}
+				groups[j.Version] = g
 			}
-			id := j.Correlation
-			if by {
-				id = *j.ProviderID
-			}
-			g.q.IDs = append(g.q.IDs, id)
+			g.q.IDs = append(g.q.IDs, j.Correlation)
 			g.jobs = append(g.jobs, j)
 		}
 		for _, g := range groups {
-			pctx, cancel := context.WithTimeout(ctx, w.cfg.Lease/3)
+			pctx, cancel := context.WithTimeout(ctx, min(w.cfg.Lease/3, time.Until(g.jobs[0].LeaseUntil)-w.cfg.HTTPTimeout))
 			e := w.status.wait(pctx, 1)
 			cancel()
-			if e != nil {
+			if e != nil || time.Until(g.jobs[0].LeaseUntil) <= w.cfg.HTTPTimeout {
 				c, cancel := persistCtx()
-				delay := max(time.Second, time.Until(time.Unix(0, w.statusCooldownUntil.Load())))
+				delay := time.Second
 				for _, j := range g.jobs {
 					if err := w.store.release(c, j, delay, "STATUS_DEFERRED"); err != nil {
 						slog.Warn("status claim release failed", "message_id", j.ID)
@@ -488,34 +591,57 @@ func (w *Workers) statusLoop(ctx context.Context) {
 				continue
 			}
 			var observations map[int64]Observation
-			observations, e = w.lookupStatus(ctx, g.q)
+			observations, e = w.lookupStatus(ctx, g.jobs[0].Version, g.q)
 			if e != nil {
 				slog.Warn("provider status lookup failed")
 			}
 			c, cancel := persistCtx()
-			for _, j := range g.jobs {
-				id := j.Correlation
-				if g.q.ByMessageID {
-					id = *j.ProviderID
-				}
-				o := observations[id]
-				if o.Valid && (o.Correlation != 0 && o.Correlation != j.Correlation || j.ProviderID != nil && o.MessageID > 0 && o.MessageID != *j.ProviderID) {
-					o = Observation{}
-				}
-				if e = w.store.finishStatus(c, j, o); e != nil {
-					slog.Warn("status persistence failed", "message_id", j.ID)
-				}
-			}
+			w.store.settleBatch(c, g.jobs, observations)
+			slog.Debug("status batch processed", "requested", len(g.jobs), "observed", len(observations))
 			cancel()
 		}
 	}
 }
 
-func (w *Workers) lookupStatus(ctx context.Context, q StatusQuery) (map[int64]Observation, error) {
-	observations, err := w.provider.Lookup(ctx, q)
-	if delay := retryAfter(err); delay > 0 {
-		w.status.cooldown(delay)
-		extendCooldown(&w.statusCooldownUntil, delay)
+func (w *Workers) checkStatusCooldown(ctx context.Context, version string) error {
+	if version != "" {
+		var blocked bool
+		err := w.store.pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM provider_cooldowns WHERE version_id=$1 AND operation='status' AND blocked_until>now())`, version).Scan(&blocked)
+		if err != nil {
+			return err
+		}
+		if blocked {
+			return errors.New("provider status cooldown")
+		}
+	}
+	return nil
+}
+
+func (w *Workers) lookupStatus(ctx context.Context, version string, q StatusQuery) (map[int64]Observation, error) {
+	if err := w.checkStatusCooldown(ctx, version); err != nil {
+		return nil, err
+	}
+	client, err := w.routed(ctx, version)
+	if err != nil {
+		return nil, err
+	}
+	observations, err := client.Lookup(ctx, q)
+	var pe *ProviderError
+	if errors.As(err, &pe) && (pe.HTTPStatus == 401 || pe.HTTPStatus == 403) {
+		slog.Error("provider status authorization failed", "version_id", version)
+	}
+
+	delay := retryAfter(err)
+	if pe != nil {
+		switch pe.HTTPStatus {
+		case 401, 403:
+			delay = max(delay, time.Minute)
+		case 429:
+			delay = max(delay, 15*time.Second)
+		}
+	}
+	if delay > 0 && version != "" {
+		w.blockVersion(version, "status", delay)
 	}
 	return observations, err
 }
@@ -557,14 +683,14 @@ func (w *Workers) freshStatus(ctx context.Context, targets []statusTarget) error
 		tg := &targets[i]
 		date := ""
 		by := false
-		if tg.Detail.Submitted != nil && time.Since(*tg.Detail.Submitted) >= 48*time.Hour {
+		if tg.Detail.Submitted != nil && outsideWindow(tg.Deadline, *tg.Detail.Submitted, time.Now(), w.cfg.UnknownAfter) {
 			date = tg.Detail.Submitted.In(w.cfg.Location).Format("2006-01-02")
 			by = tg.ProviderID != nil
 			if !by && w.cfg.ArchiveCustomerPath == "" {
 				return problem(503, "STATUS_UNAVAILABLE", "Archive status lookup is not configured for this message.")
 			}
 		}
-		key := date
+		key := tg.Version + "/" + date
 		if by {
 			key += "/id"
 		}
@@ -578,6 +704,10 @@ func (w *Workers) freshStatus(ctx context.Context, targets []statusTarget) error
 	}
 	for _, key := range order {
 		g := groups[key]
+		// Reject blocked fresh reads before they can exhaust the shared request budget.
+		if err := w.checkStatusCooldown(ctx, g.targets[0].Version); err != nil {
+			return problem(503, "STATUS_UNAVAILABLE", "Provider status lookup unavailable.")
+		}
 		for start := 0; start < len(g.targets); start += w.cfg.StatusBatch {
 			end := min(start+w.cfg.StatusBatch, len(g.targets))
 			chunk := g.targets[start:end]
@@ -595,7 +725,7 @@ func (w *Workers) freshStatus(ctx context.Context, targets []statusTarget) error
 			if e != nil {
 				return problem(503, "STATUS_RATE_LIMITED", "Provider status capacity is temporarily unavailable.")
 			}
-			observations, e := w.lookupStatus(ctx, StatusQuery{ByMessageID: g.q.ByMessageID, ArchiveDate: g.q.ArchiveDate, IDs: ids})
+			observations, e := w.lookupStatus(ctx, chunk[0].Version, StatusQuery{ByMessageID: g.q.ByMessageID, ArchiveDate: g.q.ArchiveDate, IDs: ids})
 			if e != nil {
 				return problem(503, "STATUS_UNAVAILABLE", "Provider status lookup failed.")
 			}
@@ -738,4 +868,29 @@ func (s *Store) persistInbound(ctx context.Context, p InboundPage, end time.Time
 		return e
 	}
 	return tx.Commit(ctx)
+}
+
+func (w *Workers) auditLoop(ctx context.Context) {
+	var next time.Time
+	for ctx.Err() == nil {
+		if time.Now().After(next) {
+			if err := w.store.reconcile(ctx); err != nil {
+				slog.Error("wallet reconciliation failed")
+			}
+			next = time.Now().Add(24 * time.Hour)
+		}
+		var due, urgent, reviews, refunds, refunded, overdue int64
+		if err := w.store.pool.QueryRow(ctx, `SELECT
+ (SELECT count(*) FROM message_jobs WHERE due_at<=now()),
+ (SELECT count(*) FROM messages WHERE status_deadline_at<now()+interval '1 hour' AND status_finalized_at IS NULL AND verification_state='provisional'),
+ (SELECT count(*) FROM messages WHERE financial_state='review'),
+ (SELECT count(*) FROM wallet_ledger WHERE operation='refund' AND created_at>=now()-interval '1 hour'),
+ (SELECT coalesce(sum(amount_toman),0) FROM wallet_ledger WHERE operation='refund' AND created_at>=now()-interval '1 hour'),
+ (SELECT coalesce(extract(epoch FROM now()-min(due_at)),0)::bigint FROM message_jobs WHERE kind IN ('status','reconcile') AND due_at<=now())`).Scan(&due, &urgent, &reviews, &refunds, &refunded, &overdue); err == nil {
+			slog.Info("gateway backlog", "due", due, "near_deadline", urgent, "financial_reviews", reviews, "hourly_refunds", refunds, "hourly_refund_toman", refunded, "oldest_status_overdue_seconds", overdue)
+		}
+		if !sleep(ctx, 5*time.Minute) {
+			return
+		}
+	}
 }
