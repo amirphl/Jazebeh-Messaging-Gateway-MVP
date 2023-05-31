@@ -31,12 +31,14 @@
     "message_type": "standard",
     "status": "accepted",
     "verification_state": "provisional",
-    "financial_state": "review",
+    "financial_state": "charged",
     "created_at": "2026-01-01T00:00:00Z",
     "submitted_at": null,
     "provider_accepted_at": null,
     "last_status_at": null,
-    "delivered_at": null
+    "delivered_at": null,
+    "charged_amount_toman": 300,
+    "refunded_amount_toman": 0
   },
   "MessageLookupResponse": {
     "items": []
@@ -61,9 +63,11 @@
         "recipient": "989121234567",
         "message_type": "standard",
         "status": "accepted",
-        "financial_state": "review",
+        "financial_state": "charged",
         "created_at": "2026-01-01T00:00:00Z",
-        "provider_id": "candoo"
+        "provider_id": "candoo",
+        "charged_amount_toman": 300,
+        "refunded_amount_toman": 0
       }
     ],
     "next_cursor": null
@@ -79,7 +83,9 @@
         "failed": 0,
         "blacklisted": 0,
         "rejected": 0,
-        "pending": 1
+        "pending": 1,
+        "delivery_percentage": null,
+        "failure_percentage": null
       }
     ]
   },
@@ -89,9 +95,9 @@
   },
   "Problem": {
     "type": "about:blank",
-    "title": "Not Implemented",
-    "status": 501,
-    "code": "FINANCE_DISABLED",
+    "title": "Payment Required",
+    "status": 402,
+    "code": "INSUFFICIENT_BALANCE",
     "request_id": "req"
   }
 }
