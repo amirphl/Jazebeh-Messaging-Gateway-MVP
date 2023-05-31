@@ -295,7 +295,17 @@ func (a *API) listSenders(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, 200, SenderList{Items: d})
 }
 func (a *API) finance(w http.ResponseWriter, r *http.Request) {
-	respondError(w, r, problem(501, "FINANCE_DISABLED", "Financial functionality is disabled in this MVP."))
+	q, e := url.ParseQuery(r.URL.RawQuery)
+	if e != nil {
+		respondError(w, r, problem(400, "INVALID_FILTER", "Invalid query."))
+		return
+	}
+	d, e := a.store.account(r.Context(), identity(r).Customer, strings.HasSuffix(r.URL.Path, "/balance"), q)
+	if e != nil {
+		respondError(w, r, e)
+		return
+	}
+	jsonResponse(w, 200, d)
 }
 func (a *API) report(route string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
