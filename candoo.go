@@ -48,6 +48,7 @@ type StatusQuery struct {
 	ArchiveDate string
 }
 type ProviderError struct {
+	HTTPStatus int
 	RetryAfter time.Duration
 }
 
@@ -308,7 +309,7 @@ func (p *Candoo) Lookup(ctx context.Context, q StatusQuery) (map[int64]Observati
 		return nil, errors.New("status request failed")
 	}
 	if code != 200 {
-		return nil, &ProviderError{RetryAfter: retry}
+		return nil, &ProviderError{HTTPStatus: code, RetryAfter: retry}
 	}
 	return parseObservations(b, q.ByMessageID, false)
 }
@@ -320,7 +321,7 @@ func (p *Candoo) FetchInbound(ctx context.Context, from, to time.Time, page int)
 		return out, e
 	}
 	if code != 200 {
-		return out, &ProviderError{RetryAfter: retry}
+		return out, &ProviderError{HTTPStatus: code, RetryAfter: retry}
 	}
 	var raw struct {
 		Items       []InboundRecord `json:"inboundMessages"`
