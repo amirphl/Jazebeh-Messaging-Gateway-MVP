@@ -3,6 +3,10 @@ package main
 import "time"
 
 type Job struct {
+	LeaseUntil                                                           time.Time
+	Version, Customer                                                    string
+	Deadline                                                             *time.Time
+	StatusAttempts                                                       int
 	ID, Token, Kind, Source, Recipient, Body, Type, Status, Verification string
 	Correlation                                                          int64
 	ProviderID                                                           *int64
@@ -29,59 +33,38 @@ func mapStatus(code int) (string, bool) {
 	}
 	return "", false
 }
+func outsideWindow(deadline *time.Time, start, now time.Time, fallback time.Duration) bool {
+	if deadline != nil {
+		return !now.Before(*deadline)
+	}
+	return now.Sub(start) >= fallback
+}
+
 func statusTransition(j Job, o Observation, now time.Time, verifyAfter, unknownAfter time.Duration) (state, verification string, delay time.Duration, done bool) {
 	state, verification = j.Status, j.Verification
-	age := now.Sub(j.Created)
+	start := j.Created
 	if j.Submitted != nil {
-		age = now.Sub(*j.Submitted)
+		start = *j.Submitted
 	}
-	delay = time.Minute
+	age := now.Sub(start)
+	if verification == "manual_review" && terminal(state) {
+		return state, verification, 0, true
+	}
 	next, known := mapStatus(o.Code)
+	if verification == "verified" {
+		if o.Valid && known && terminal(next) && next != state {
+			return state, "manual_review", 0, true
+		}
+		return state, verification, 0, true
+	}
+	if outsideWindow(j.Deadline, start, now, unknownAfter) {
+		return "manual_review", "manual_review", 0, true
+	}
 	if !o.Valid || !known {
-		if age >= unknownAfter && !terminal(state) {
-			state, verification = "manual_review", "manual_review"
-		} else if age >= unknownAfter && terminal(state) && verification != "verified" {
-			verification = "manual_review"
-		}
-		if age >= 2*time.Hour {
-			delay = 6 * time.Hour
-		} else {
-			delay = 5 * time.Minute
-		}
-		return
+		return state, verification, time.Minute, false
 	}
-	if verification == "verified" && terminal(state) && !terminal(next) {
-		delay = 6 * time.Hour
-		return
+	if terminal(next) && age >= verifyAfter {
+		return next, "verified", 0, true
 	}
-	if terminal(next) {
-		if next == state && age >= verifyAfter {
-			verification = "verified"
-			done = true
-		} else {
-			verification = "provisional"
-			if age >= verifyAfter {
-				delay = 5 * time.Minute
-			} else {
-				delay = min(15*time.Minute, verifyAfter-age)
-			}
-		}
-	} else {
-		verification = "provisional"
-		switch {
-		case age < 5*time.Minute:
-			delay = time.Minute
-		case age < 30*time.Minute:
-			delay = 5 * time.Minute
-		case age < 2*time.Hour:
-			delay = 15 * time.Minute
-		default:
-			delay = 30 * time.Minute
-		}
-		if age >= 48*time.Hour {
-			delay = 6 * time.Hour
-		}
-	}
-	state = next
-	return
+	return next, "provisional", max(0, verifyAfter-age), false
 }
