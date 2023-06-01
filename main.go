@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const version = "1.0.0-mvp"
+const version = "1.1.0"
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
@@ -72,7 +72,7 @@ func run(args []string) error {
 		cmd = args[0]
 	}
 	if cmd == "migrate" || cmd == "serve" {
-		c, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		c, cancel := context.WithTimeout(ctx, 30*time.Minute)
 		e = s.migrate(c)
 		cancel()
 		if e != nil {
@@ -83,20 +83,17 @@ func run(args []string) error {
 		}
 	}
 	if cmd == "admin" {
-		c, cancel := context.WithTimeout(ctx, 30*time.Second)
+		timeout := 30 * time.Second
+		if len(args) > 1 && args[1] == "wallet-reconcile" {
+			timeout = 10 * time.Minute
+		}
+		c, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		return admin(c, s, cfg, args[1:])
 	}
 	if cmd != "serve" {
 		return errors.New("unknown command")
 	}
-	lockCtx, release := context.WithTimeout(ctx, 5*time.Second)
-	session, e := acquireGatewaySession(lockCtx, s)
-	release()
-	if e != nil {
-		return e
-	}
-	defer session.conn.Close(context.Background())
 	ctx, cancelService := context.WithCancelCause(ctx)
 	defer cancelService(nil)
 	provider := newCandoo(cfg)
@@ -106,12 +103,32 @@ func run(args []string) error {
 	if e != nil {
 		return e
 	}
+	workers.healthy.Store(true)
+	workers.launch(ctx, workers.maintenance)
 	workers.launch(ctx, func(ctx context.Context) {
-		if err := session.monitor(ctx); err != nil {
-			cancelService(err)
+		for ctx.Err() == nil {
+			lockCtx, release := context.WithTimeout(ctx, 5*time.Second)
+			session, err := acquireGatewaySession(lockCtx, s)
+			release()
+			if err != nil {
+				if !sleep(ctx, 3*time.Second) {
+					return
+				}
+				continue
+			}
+			defer func() {
+				session.mu.Lock()
+				defer session.mu.Unlock()
+				_ = session.conn.Close(context.Background())
+			}()
+			slog.Info("worker leadership acquired")
+			workers.start(ctx, session)
+			if err = session.monitor(ctx); err != nil {
+				cancelService(err)
+			}
+			return
 		}
 	})
-	workers.start(ctx, session)
 	// The handler boundary uses net/http semantics, adapted once to Fiber v3.
 	app := newFiberApp(api, cfg)
 	done := make(chan error, 1)
@@ -136,8 +153,9 @@ func run(args []string) error {
 // Use the lock-owning session for every durable submit decision. A reconnected
 // pool can claim a job, but cannot authorize a provider send after session loss.
 type gatewaySession struct {
-	conn *pgx.Conn
-	mu   sync.Mutex // pgx.Conn supports one operation at a time
+	retention time.Duration
+	conn      *pgx.Conn
+	mu        sync.Mutex // pgx.Conn supports one operation at a time
 }
 
 func acquireGatewaySession(ctx context.Context, s *Store) (*gatewaySession, error) {
@@ -154,7 +172,7 @@ func acquireGatewaySession(ctx context.Context, s *Store) (*gatewaySession, erro
 		}
 		return nil, errors.New("another application instance is active")
 	}
-	return &gatewaySession{conn: conn}, nil
+	return &gatewaySession{conn: conn, retention: s.cfg.UnknownAfter}, nil
 }
 
 func (session *gatewaySession) monitor(ctx context.Context) error {
