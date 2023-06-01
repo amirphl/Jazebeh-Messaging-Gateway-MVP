@@ -9,3 +9,5 @@ coverage.out
 canary-*.json
 swagger/swagger-ui*.js
 swagger/swagger-ui*.css
+
+__pycache__/
