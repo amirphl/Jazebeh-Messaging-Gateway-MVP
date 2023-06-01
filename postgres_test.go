@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/gofiber/fiber/v3"
+	"github.com/jackc/pgx/v5"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -72,7 +73,7 @@ func TestPostgresGateway(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	c := Config{DBURL: dbURL, PoolMax: 16, PoolMin: 1, BodyMax: 8 * 1024 * 1024, BatchMax: 1000, KeyRate: 10000, KeyBurst: 10000, IPRate: 10000, IPBurst: 10000, ReportConcurrency: 4, ReportTimeout: 10 * time.Second, AcceptTimeout: 5 * time.Second, HTTPTimeout: time.Second, Lease: 60 * time.Second, VerifyAfter: time.Hour, UnknownAfter: 24 * time.Hour, MaxAttempts: 5, Pepper: []byte(strings.Repeat("a", 32)), CursorKey: []byte(strings.Repeat("b", 32)), Location: time.UTC}
+	c := Config{ProviderKey: "mock-global", MasterKey: bytes.Repeat([]byte{1}, 32), RetryInitial: time.Minute, RetryMax: 30 * time.Minute, PendingInterval: 15 * time.Minute, FinalMargin: 5 * time.Minute, DBURL: dbURL, PoolMax: 16, PoolMin: 1, BodyMax: 8 * 1024 * 1024, BatchMax: 1000, KeyRate: 10000, KeyBurst: 10000, IPRate: 10000, IPBurst: 10000, ReportConcurrency: 4, ReportTimeout: 10 * time.Second, AcceptTimeout: 5 * time.Second, HTTPTimeout: time.Second, Lease: 60 * time.Second, VerifyAfter: time.Hour, UnknownAfter: 24 * time.Hour, MaxAttempts: 5, Pepper: []byte(strings.Repeat("a", 32)), CursorKey: []byte(strings.Repeat("b", 32)), Location: time.UTC}
 	bootstrap, e := openStore(ctx, c)
 	if e != nil {
 		t.Fatal(e)
@@ -100,6 +101,7 @@ func TestPostgresGateway(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer s.pool.Close()
+	t.Run("upgrade from previous schema", func(t *testing.T) { testPrepaidUpgrade(t, ctx, s) })
 	if e = s.migrate(ctx); e != nil {
 		t.Fatal(e)
 	}
@@ -114,6 +116,12 @@ func TestPostgresGateway(t *testing.T) {
 			t.Fatal(e)
 		}
 		if _, e := s.pool.Exec(ctx, `INSERT INTO api_keys(id,customer_id,prefix,digest,scopes) VALUES($1,$2,$3,$4,$5)`, kid, id, p, digest(c.Pepper, k), permissions); e != nil {
+			t.Fatal(e)
+		}
+		if e := s.financialCommand(ctx, "customer-price-set", id, "test", "", "", "", 300); e != nil {
+			t.Fatal(e)
+		}
+		if e := s.financialCommand(ctx, "wallet-topup", id, "test", "seed", "initial", "", 30000); e != nil {
 			t.Fatal(e)
 		}
 		return id, kid, k
@@ -191,7 +199,7 @@ func TestPostgresGateway(t *testing.T) {
 		}
 		// Import a delayed page after all transfers, including records exactly on boundaries.
 		times := []time.Time{first.Add(-time.Microsecond), first, second, third, released, start(next)}
-		page := InboundPage{TotalPages: 1}
+		page := InboundPage{TotalPages: 1, TotalItems: int64(len(times))}
 		for i, at := range times {
 			page.Items = append(page.Items, InboundRecord{ProviderID: int64(900 + i), ServiceNumber: "982142750002", MobileNumber: "989121234567", Message: fmt.Sprint(i), ReceivedDate: at.Format(time.RFC3339Nano)})
 		}
@@ -264,6 +272,23 @@ func TestPostgresGateway(t *testing.T) {
 	want(request("POST", "/v1/messages", readKey, "idem_read_12345678", basicJSON), 403)
 	want(request("POST", "/v1/messages", bkey, "idem_b_1234567890", basicJSON), 403)
 	const idem = "idem_same_1234567890"
+	// No implicit route even when the environment contains a valid Candoo key.
+	want(request("POST", "/v1/messages", akey, idem, basicJSON), 503)
+	want(request("POST", "/v1/messages/batch", akey, idem, `{"messages":[`+basicJSON+`]}`), 503)
+	var envKey string
+	if e = s.pool.QueryRow(ctx, `SELECT id::text FROM provider_credentials WHERE is_global`).Scan(&envKey); e != nil {
+		t.Fatal(e)
+	}
+	assign := func(op, key, customer string) error {
+		return s.manageCredential(ctx, "provider-key-"+op, key, "", customer, "", "tester")
+	}
+	if e = assign("assign", envKey, a); e != nil {
+		t.Fatal(e)
+	}
+	if assign("assign", envKey, b) == nil {
+		t.Fatal("environment key shared")
+	}
+
 	// Concurrent acceptance and replay must yield exactly one message, one queue entry and one immutable response.
 	var wg sync.WaitGroup
 	responses := make(chan *httptest.ResponseRecorder, 8)
@@ -309,7 +334,7 @@ func TestPostgresGateway(t *testing.T) {
 	rr = request("GET", "/v1/messages/"+first.Message.ID, akey, "", "")
 	want(rr, 200)
 	var detail Detail
-	if e = json.Unmarshal(rr.Body.Bytes(), &detail); e != nil || detail.Financial != "review" || detail.ReservedAmountToman != nil {
+	if e = json.Unmarshal(rr.Body.Bytes(), &detail); e != nil || detail.Financial != "charged" || detail.ChargedAmountToman == nil || *detail.ChargedAmountToman != 300 || detail.ReservedAmountToman != nil {
 		t.Fatal("finance compatibility", e)
 	}
 	if _, e = s.pool.Exec(ctx, `UPDATE messages SET submitted_at=now(),status='provider_accepted',verification_state='provisional' WHERE id=$1`, first.Message.ID); e != nil {
@@ -407,6 +432,18 @@ func TestPostgresGateway(t *testing.T) {
 	provider.lookupFn = nil
 
 	bBody := strings.Replace(strings.Replace(basicJSON, "order-1", "tenant-b-message", 1), "snd_test", "snd_b", 1)
+	want(request("POST", "/v1/messages", bkey, "idem_b_message_12345678", bBody), 503)
+	bKeyID := uuid()
+	if _, e = s.pool.Exec(ctx, `INSERT INTO provider_credentials(id,label) VALUES($1,'tenant-b')`, bKeyID); e != nil {
+		t.Fatal(e)
+	}
+	if e = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error { return s.saveVersion(ctx, tx, bKeyID, "tenant-b-secret") }); e != nil {
+		t.Fatal(e)
+	}
+	t.Run("credential-specific cooldowns", func(t *testing.T) { testVersionCooldowns(t, ctx, s, bKeyID) })
+	if e = assign("assign", bKeyID, b); e != nil {
+		t.Fatal(e)
+	}
 	rr = request("POST", "/v1/messages", bkey, "idem_b_message_12345678", bBody)
 	want(rr, 202)
 	var bAccepted SingleResponse
@@ -466,8 +503,8 @@ func TestPostgresGateway(t *testing.T) {
 	if strings.Contains(rr.Body.String(), "snd_test") {
 		t.Fatal("cross-tenant sender leak")
 	}
-	want(request("GET", "/v1/account/balance", akey, "", ""), 501)
-	want(request("GET", "/v1/account/ledger", akey, "", ""), 501)
+	want(request("GET", "/v1/account/balance", akey, "", ""), 200)
+	want(request("GET", "/v1/account/ledger", akey, "", ""), 200)
 	from := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
 	to := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
 	filter := "from=" + url.QueryEscape(from) + "&to=" + url.QueryEscape(to)
@@ -513,7 +550,7 @@ func TestPostgresGateway(t *testing.T) {
 		t.Fatal(e)
 	}
 	var expiredState, expiredVerification string
-	if e = s.pool.QueryRow(ctx, `SELECT status,verification_state FROM messages WHERE customer_id=$1 AND client_message_id='order-expired'`, a).Scan(&expiredState, &expiredVerification); e != nil || expiredState != "failed" || expiredVerification != "manual_review" {
+	if e = s.pool.QueryRow(ctx, `SELECT status,verification_state FROM messages WHERE customer_id=$1 AND client_message_id='order-expired'`, a).Scan(&expiredState, &expiredVerification); e != nil || expiredState != "failed" || expiredVerification != "verified" {
 		t.Fatalf("business validity not enforced: %s %s %v", expiredState, expiredVerification, e)
 	}
 	if e = s.pool.QueryRow(ctx, `SELECT count(*) FROM message_jobs j JOIN messages m ON m.id=j.message_id WHERE m.customer_id=$1 AND m.client_message_id='order-expired'`, a).Scan(&n); e != nil || n != 0 {
@@ -581,7 +618,16 @@ func TestPostgresGateway(t *testing.T) {
 	if err := original.monitor(probe); err == nil {
 		t.Fatal("lock monitor failed to report the dead session")
 	}
-	attempts, e := session.markSubmitting(ctx, jobs, c.HTTPTimeout+5*time.Second)
+	attempts := map[string]string{}
+	for _, job := range jobs {
+		marked, err := session.markSubmitting(ctx, []Job{job}, c.HTTPTimeout+5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range marked {
+			attempts[k] = v
+		}
+	}
 	if e != nil || len(attempts) != 3 {
 		t.Fatal("attempt persistence", len(attempts), e)
 	}
@@ -651,6 +697,7 @@ func TestPostgresGateway(t *testing.T) {
 		if err != nil || len(batchAttempts) != 3 {
 			t.Fatalf("mark collision test jobs: %d %v", len(batchAttempts), err)
 		}
+		archiveProviderID = 987654
 		conflict, success, rejection := batchJobs[0], batchJobs[1], batchJobs[2]
 		result := SubmitResult{Items: map[int64]Observation{
 			conflict.Correlation:  {MessageID: archiveProviderID, Code: 200, Status: "ACCEPTED", Valid: true},
@@ -667,10 +714,10 @@ func TestPostgresGateway(t *testing.T) {
 		}{
 			{conflict, "submission_unknown", "reconcile", "ambiguous", 0},
 			{success, "provider_accepted", "status", "accepted", 7654321},
-			{rejection, "provider_rejected", "status", "rejected", 0},
+			{rejection, "provider_rejected", "", "rejected", 0},
 		} {
 			var matches bool
-			err := s.pool.QueryRow(ctx, `SELECT m.status=$2 AND j.kind=$3 AND a.outcome=$4 AND COALESCE(m.provider_message_id,0)=$5 AND verification_state='provisional' FROM messages m JOIN message_jobs j ON j.message_id=m.id JOIN submission_attempts a ON a.message_id=m.id WHERE m.id=$1`, tc.job.ID, tc.state, tc.kind, tc.outcome, tc.mid).Scan(&matches)
+			err := s.pool.QueryRow(ctx, `SELECT m.status=$2 AND coalesce(j.kind,'')=$3 AND a.outcome=$4 AND COALESCE(m.provider_message_id,0)=$5 AND CASE WHEN $2='provider_rejected' THEN verification_state='verified' AND financial_state='refunded' ELSE verification_state='provisional' END FROM messages m LEFT JOIN message_jobs j ON j.message_id=m.id JOIN submission_attempts a ON a.message_id=m.id WHERE m.id=$1`, tc.job.ID, tc.state, tc.kind, tc.outcome, tc.mid).Scan(&matches)
 			if err != nil || !matches {
 				t.Fatalf("unexpected stored result for %s: %v", tc.state, err)
 			}
@@ -718,25 +765,56 @@ func TestPostgresGateway(t *testing.T) {
 	if res.StatusCode != http.StatusRequestEntityTooLarge || oversizedProblem.Code != "PAYLOAD_TOO_LARGE" || res.Header.Get("Content-Type") != "application/problem+json" || res.Header.Get("X-Request-Id") == "" {
 		t.Fatalf("Fiber error contract failed: %d %+v", res.StatusCode, oversizedProblem)
 	}
+	if e = assign("unassign", envKey, a); e != nil {
+		t.Fatal(e)
+	}
+	want(request("POST", "/v1/messages", akey, idem, basicJSON), 202)
 	if _, e = s.pool.Exec(ctx, `UPDATE api_keys SET active=false WHERE id=$1`, akid); e != nil {
 		t.Fatal(e)
 	}
 	want(request("GET", "/v1/senders", akey, "", ""), 401)
+	t.Run("prepaid", func(t *testing.T) {
+		id, kid, _ := createTenant("prepaid", perms)
+		testBilling(t, ctx, s, session, Auth{id, kid, perms}, a)
+	})
+	if err := s.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
 }
 
-func TestFreshStatusProviderCooldown(t *testing.T) {
-	provider := &testStatusProvider{lookupFn: func(context.Context, StatusQuery) (map[int64]Observation, error) {
-		return nil, &ProviderError{RetryAfter: time.Minute}
+func testVersionCooldowns(t *testing.T, ctx context.Context, s *Store, key string) {
+	var first, other string
+	if err := s.pool.QueryRow(ctx, `SELECT v.id::text,o.id::text FROM provider_versions v CROSS JOIN provider_versions o WHERE v.credential_id=$1 AND o.credential_id<>$1 LIMIT 1`, key).Scan(&first, &other); err != nil {
+		t.Fatal(err)
+	}
+	defer s.pool.Exec(ctx, `DELETE FROM provider_cooldowns WHERE version_id=$1`, first)
+	provider := &testStatusProvider{lookupFn: func(_ context.Context, q StatusQuery) (map[int64]Observation, error) {
+		if q.IDs[0] == 1 {
+			return nil, &ProviderError{HTTPStatus: 429, RetryAfter: time.Minute}
+		}
+		return map[int64]Observation{2: {Valid: true, Code: 1}}, nil
 	}}
-	w := newWorkers(nil, provider, Config{StatusEnabled: true, StatusRate: 10, StatusBatch: 10, Lease: time.Minute})
+	cfg := Config{StatusEnabled: true, StatusRate: 10, StatusBatch: 10, Lease: time.Minute}
+	w := newWorkers(s, provider, cfg)
 	w.status.readyAt = time.Now()
-	targets := []statusTarget{{Correlation: 1}}
-	if err := w.freshStatus(context.Background(), targets); err == nil {
+	targets := []statusTarget{{Correlation: 1, Version: first}}
+	if err := w.freshStatus(ctx, targets); err == nil {
 		t.Fatal("provider failure accepted")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	if err := w.freshStatus(ctx, targets); err == nil || len(provider.recordedQueries()) != 1 || time.Until(time.Unix(0, w.statusCooldownUntil.Load())) < 30*time.Second {
-		t.Fatal("fresh lookup failed to enforce shared provider cooldown")
+	w.blockVersion(first, "status", time.Second)
+	replica := newWorkers(s, provider, cfg)
+	replica.status.readyAt = time.Now()
+	if err := replica.freshStatus(ctx, targets); err == nil || len(provider.recordedQueries()) != 1 {
+		t.Fatal("replica ignored cooldown")
+	}
+	if len(replica.status.events) != 0 {
+		t.Fatal("blocked request consumed shared quota")
+	}
+	if err := replica.freshStatus(ctx, []statusTarget{{Correlation: 2, Version: other}}); err != nil {
+		t.Fatal("unrelated credential blocked", err)
+	}
+	var valid bool
+	if err := s.pool.QueryRow(ctx, `SELECT blocked_until>now()+interval '30 seconds' FROM provider_cooldowns WHERE version_id=$1 AND operation='status'`, first).Scan(&valid); err != nil || !valid {
+		t.Fatal("shortened Retry-After", err)
 	}
 }
