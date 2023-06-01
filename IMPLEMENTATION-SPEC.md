@@ -1,5 +1,7 @@
 # Jazebeh Messaging Gateway — Go MVP
 
+> **Historical 1.0 specification.** For version 1.1 use the [engineering reference](docs/prepaid-gateway.md), [operator runbook](docs/prepaid-operations.md) and [current contract](docs/CONTRACT.md). They supersede the finance exclusions, shared provider routing, status timing, account stubs and single-instance restrictions below.
+
 **Version:** 1.0 MVP · 15 December 2026
 **Public contract:** `openapi-mvp.yaml` (OpenAPI 3.1.0 profile of the supplied API)
 **Deployment:** one Go application + one PostgreSQL database, one Dockerfile, one Compose file, one host; existing Nginx remains outside Compose and under the owner's control.
