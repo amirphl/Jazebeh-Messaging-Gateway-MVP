@@ -41,13 +41,13 @@ class CanaryTests(unittest.TestCase):
                 self.assertEqual(set(payload["client_message_ids"]), set(accepted))
                 return 200, {"items": rows}
             if path.startswith("/v1/messages/"):
-                return 200, dict(status="delivered", verification_state="verified")
+                return 200, dict(status="provider_accepted", verification_state="provisional")
             if url.path.startswith("/v1/reports/"):
                 for entry in accepted.values():
                     self.assertEqual(filters["client_reference"], [entry["client_reference"]])
                 if url.path.endswith("summary"):
-                    return 200, {"buckets": [{"total_messages": len(rows), "delivered": len(rows)}]}
-                return 200, {"items": rows, "next_cursor": None}
+                    return 200, {"buckets": [{"total_messages": len(rows), "delivered": 0, "pending": len(rows), "charged_amount_toman": 300 * len(rows)}]}
+                return 200, {"items": [dict(row, status="provider_accepted", financial_state="charged", charged_amount_toman=300) for row in rows], "next_cursor": None}
             self.assertEqual(url.path, "/v1/inbound-messages")
             if not accepted:
                 return 200, {"items": [], "next_cursor": None}
