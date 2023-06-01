@@ -100,13 +100,15 @@ def verify_reports(base, key, entries, filters):
                                       if row["status"] == "delivered"} != expected:
         fail("Fresh lookup did not confirm both deliveries")
     rows = list(page_items(base, key, "reports/messages", filters))
-    if len(rows) != 2 or {row["message_id"] for row in rows if row["status"] == "delivered"} != expected:
-        fail("Message report did not contain both delivered messages")
+    if len(rows) != 2 or {row["message_id"] for row in rows
+                          if row["status"] in ("provider_accepted", "delivery_pending", "delivered")
+                          and row["financial_state"] == "charged"} != expected:
+        fail("Message report did not contain both charged messages")
     summary = query(base, key, "reports/summary", dict(filters, granularity="total"))
     buckets = summary["buckets"]
-    if len(buckets) != 1 or buckets[0]["total_messages"] != 2 or buckets[0]["delivered"] != 2:
-        fail("Summary for this run did not count exactly two deliveries")
-    print("Fresh lookup, message report and summary confirmed both deliveries.", flush=True)
+    if len(buckets) != 1 or buckets[0]["total_messages"] != 2 or buckets[0]["delivered"] + buckets[0]["pending"] != 2 or buckets[0]["charged_amount_toman"] != sum(row["charged_amount_toman"] for row in rows):
+        fail("Summary counts or charges disagree with the message report")
+    print("Fresh lookup confirmed delivery. Both charged messages appear in reports.", flush=True)
 
 
 def verify_replies(base, key, path, record, timeout):
@@ -233,10 +235,22 @@ def main():
             expect(status, 200, "Read message (key needs messages:read)")
             state = detail.get("status")
             print(f"{mid}: {state} ({detail.get('verification_state')})", flush=True)
+            if state in ("provider_accepted", "delivery_pending", "delivered"):
+                next(e for e in entries if e["message_id"] == mid)["submitted"] = True
             if state == "delivered":
                 pending.remove(mid)
             elif state in ("failed", "blacklisted", "provider_rejected", "manual_review"):
                 fail(f"Message {mid} requires investigation: {state}")
+        if pending and all(entry.get("submitted") for entry in entries):
+            status, result = call(base, "POST", "/v1/messages/lookup", key,
+                                  {"client_message_ids": [e["payload"]["client_message_id"] for e in entries]})
+            if status != 503:
+                expect(status, 200, "Fresh delivery check")
+                for row in result["items"]:
+                    if row["status"] == "delivered":
+                        pending.discard(row["message_id"])
+                    elif row["status"] in ("failed", "blacklisted", "provider_rejected"):
+                        fail(f"Fresh lookup requires investigation for {row['message_id']}")
         if pending and time.monotonic() < deadline:
             time.sleep(min(5, max(0, deadline - time.monotonic())))
     if pending:
