@@ -6,6 +6,7 @@ usage() {
 Usage:
   TEST_RECIPIENT=989121234567 \
   TEST_SENDER_NUMBER=982142750000 \
+  TEST_PROVIDER_KEY_ID=UNASSIGNED_CREDENTIAL_UUID \
   CONFIRM_REAL_SMS=I_OWN_THE_RECIPIENT \
   bash scripts/test-local.sh
 
@@ -33,11 +34,15 @@ BODY=""
 HTTP_STATUS=""
 KEY_IDS=()
 SENDER_ASSIGNED=false
+PROVIDER_ASSIGNED=false
 
 cleanup() {
   local rc=$?
   set +e
   if [[ -n ${TEST_CONTAINER:-} ]]; then
+    if [[ $PROVIDER_ASSIGNED == true ]]; then
+      docker exec "$TEST_CONTAINER" /app/jazebeh admin provider-key-unassign --customer "$CUSTOMER" --key "$TEST_PROVIDER_KEY_ID" --actor local-canary || rc=1
+    fi
     if [[ $SENDER_ASSIGNED == true ]]; then
       docker exec "$TEST_CONTAINER" /app/jazebeh admin sender-unassign --customer "$CUSTOMER" --sender "$SENDER" || rc=1
     fi
@@ -85,6 +90,7 @@ for dependency in docker curl python3 make; do
   command -v "$dependency" >/dev/null 2>&1 || die "Missing dependency: $dependency"
 done
 
+: "${TEST_PROVIDER_KEY_ID:?Select an enabled unassigned provider key UUID from provider-key-list}"
 : "${TEST_RECIPIENT:?Set TEST_RECIPIENT to a phone you control}"
 : "${TEST_SENDER_NUMBER:?Set TEST_SENDER_NUMBER to an approved Candoo service number}"
 : "${CONFIRM_REAL_SMS:?Set CONFIRM_REAL_SMS=I_OWN_THE_RECIPIENT to authorize three real SMS messages}"
@@ -174,6 +180,10 @@ poll_delivered() {
     for id in "${remaining[@]}"; do
       request GET "/v1/messages/$id" 200 "$MAIN_KEY"
       state=$(json_value 'import json,sys; print(json.load(sys.stdin)["status"])')
+      if [[ $REQUIRE_DELIVERED == 1 && ( $state == provider_accepted || $state == delivery_pending ) ]]; then
+        request POST /v1/messages/lookup 200 "$MAIN_KEY" "{\"message_ids\":[\"$id\"]}"
+        state=$(json_value 'import json,sys; print(json.load(sys.stdin)["items"][0]["status"])')
+      fi
       last_states[$id]=$state
       printf 'poll=%d message=%s status=%s\n' "$attempt" "$id" "$state"
       case $state in
@@ -263,7 +273,7 @@ CURRENT_STEP="Check direct Candoo DNS and HTTPS from the app runtime"
 docker exec "$TEST_CONTAINER" sh -c 'getent hosts api.candoosms.com >/dev/null && wget -q -T 10 -O /dev/null https://api.candoosms.com' || \
   die "Direct Candoo access failed in $TEST_CONTAINER; use the proxy-free host-network runtime with working host DNS"
 CURRENT_STEP="Check real Candoo credential and balance endpoint"
-admin provider-balance >/dev/null
+admin provider-balance --key "$TEST_PROVIDER_KEY_ID" >/dev/null
 
 RUN_ID="local-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 FROM=$(date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%SZ)
@@ -272,6 +282,10 @@ PERMISSIONS='messages:send,messages:read,senders:read,reports:read,inbound:read,
 
 CURRENT_STEP="Create primary test customer"
 CUSTOMER=$(admin customer-create --name "$RUN_ID-primary")
+admin provider-key-assign --key "$TEST_PROVIDER_KEY_ID" --customer "$CUSTOMER" --actor local-canary
+PROVIDER_ASSIGNED=true
+admin customer-price-set --customer "$CUSTOMER" --amount 300 --actor local-canary
+admin wallet-topup --customer "$CUSTOMER" --amount 900 --actor local-canary --reason "Three test messages" --idempotency-key "$RUN_ID-credit"
 issue_key "$CUSTOMER" "$PERMISSIONS"
 MAIN_KEY_ID=$KEY_ID
 MAIN_KEY=$KEY_SECRET
@@ -322,7 +336,7 @@ step "Wait for all three real messages to reach delivered state" poll_delivered 
 
 step "Read single message detail" request GET "/v1/messages/$SINGLE_ID" 200 "$MAIN_KEY"
 json_assert 'Validate message detail' \
-  "import json,sys; d=json.load(sys.stdin); assert d['message_id'] == '$SINGLE_ID', d; assert d['status'] == 'delivered' if '$REQUIRE_DELIVERED' == '1' else d['status'] in ('delivered','delivery_pending','provider_accepted'), d; assert d['financial_state'] == 'review', d"
+  "import json,sys; d=json.load(sys.stdin); assert d['message_id'] == '$SINGLE_ID', d; assert d['status'] in ('delivered','delivery_pending','provider_accepted'), d; assert d['financial_state'] == 'charged' and d['charged_amount_toman'] == 300, d"
 
 LOOKUP_PAYLOAD="{\"message_ids\":[\"$SINGLE_ID\"],\"client_message_ids\":[\"$RUN_ID-single\",\"$RUN_ID-batch-1\",\"$RUN_ID-batch-2\"]}"
 step "Lookup and deduplicate all messages" request POST /v1/messages/lookup 200 "$MAIN_KEY" "$LOOKUP_PAYLOAD"
@@ -344,18 +358,16 @@ json_assert 'Validate default body omission' \
 
 step "Validate delivered summary counts" request GET "/v1/reports/summary?from=$FROM&to=$TO&granularity=total" 200 "$MAIN_KEY"
 json_assert 'Check summary totals after idempotent replays' \
-  "import json,sys; d=json.load(sys.stdin); b=d['buckets'][0]; assert b['total_messages'] == 3, d; assert b['delivered'] == 3 if '$REQUIRE_DELIVERED' == '1' else b['delivered'] + b['pending'] == 3, d; assert b['failed'] == 0 and b['blacklisted'] == 0 and b['rejected'] == 0, d"
+  "import json,sys; d=json.load(sys.stdin); b=d['buckets'][0]; assert b['total_messages'] == 3, d; assert b['charged_amount_toman'] == 900 and b['delivered'] + b['pending'] == 3, d; assert b['failed'] == 0 and b['blacklisted'] == 0 and b['rejected'] == 0, d"
 
 step "List inbound messages through the authorized route" request GET "/v1/inbound-messages?limit=10" 200 "$MAIN_KEY"
 json_assert 'Validate inbound response shape' \
   'import json,sys; d=json.load(sys.stdin); assert isinstance(d["items"], list), d'
 
-step "Check balance finance compatibility" request GET /v1/account/balance 501 "$MAIN_KEY"
-json_assert 'Validate balance FINANCE_DISABLED problem' \
-  'import json,sys; d=json.load(sys.stdin); assert d["code"] == "FINANCE_DISABLED", d'
-step "Check ledger finance compatibility" request GET /v1/account/ledger 501 "$MAIN_KEY"
-json_assert 'Validate ledger FINANCE_DISABLED problem' \
-  'import json,sys; d=json.load(sys.stdin); assert d["code"] == "FINANCE_DISABLED", d'
+step "Check wallet balance" request GET /v1/account/balance 200 "$MAIN_KEY"
+json_assert 'Validate exact balance' 'import json,sys; assert json.load(sys.stdin)["available_amount_toman"] == 0'
+step "Check ledger" request GET /v1/account/ledger 200 "$MAIN_KEY"
+json_assert 'Validate ledger' 'import json,sys; assert [r["amount_toman"] for r in json.load(sys.stdin)["items"]] == [-600,-300,900]'
 
 CURRENT_STEP="Create isolated second tenant"
 OTHER_CUSTOMER=$(admin customer-create --name "$RUN_ID-other")
