@@ -205,14 +205,14 @@ func TestStatusTransitions(t *testing.T) {
 	}
 	j.Verification = v
 	s, v, _, done = statusTransition(j, Observation{Code: 2, Valid: true}, now, time.Hour, 24*time.Hour)
-	if s != "delivered" || v != "verified" || done {
+	if s != "delivered" || v != "verified" || !done {
 		t.Fatal("verified state overwritten")
 	}
 	j.Status = "submission_unknown"
 	j.Verification = "provisional"
 	j.Created = now.Add(-48 * time.Hour)
 	s, v, _, done = statusTransition(j, Observation{Code: -1, Valid: true}, now, time.Hour, 24*time.Hour)
-	if s != "manual_review" || v != "manual_review" || done {
+	if s != "manual_review" || v != "manual_review" || !done {
 		t.Fatal("NOT FOUND treated as definitive")
 	}
 }
@@ -237,6 +237,27 @@ func TestConfig(t *testing.T) {
 		t.Fatal("unsafe lease accepted")
 	}
 }
+func TestDedicatedCredentialsOnly(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://test@localhost/test")
+	t.Setenv("API_KEY_PEPPER", strings.Repeat("ab", 32))
+	t.Setenv("CURSOR_SECRET", strings.Repeat("cd", 32))
+	t.Setenv("PROVIDER_MASTER_KEY", strings.Repeat("ef", 32))
+	t.Setenv("CANDOO_API_KEY", "")
+	t.Setenv("CANDOO_INBOUND_ENABLED", "false")
+	t.Setenv("CANDOO_SEND_ENABLED", "true")
+	t.Setenv("CANDOO_STATUS_ENABLED", "true")
+	for _, k := range []string{"CANDOO_MESSAGES_PER_SECOND", "CANDOO_REQUESTS_PER_SECOND", "CANDOO_STATUS_REQUESTS_PER_SECOND"} {
+		t.Setenv(k, "1")
+	}
+	if _, e := loadConfig(); e != nil {
+		t.Fatal(e)
+	}
+	t.Setenv("PROVIDER_MASTER_KEY", "")
+	if _, e := loadConfig(); e == nil {
+		t.Fatal("worker enabled without decryption key")
+	}
+}
+
 func TestWireFixtures(t *testing.T) {
 	b, e := os.ReadFile("testdata/wire-fixtures.json")
 	if e != nil {
@@ -249,7 +270,8 @@ func TestWireFixtures(t *testing.T) {
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	id := "00000000-0000-4000-8000-000000000001"
 	a := Accepted{id, "order-1", "accepted", "/v1/messages/" + id}
-	models := map[string]any{"AcceptedMessageResponse": SingleResponse{"req", at, a}, "AcceptedMessageBatchResponse": BatchResponse{"req", at, 1, []Accepted{a}}, "MessageDetail": Detail{ID: id, ClientID: "order-1", Sender: "snd_test", Recipient: "989121234567", Type: "standard", Status: "accepted", Verification: "provisional", Financial: "review", Created: at}, "MessageLookupResponse": MessageLookupResponse{Items: []Detail{}}, "SenderList": SenderList{Items: []Sender{{"snd_test", "sms", "Test", "active"}}}, "MessageReportPage": MessageReportPage{Items: []ReportItem{{ID: id, ClientID: "order-1", Created: at, Sender: "snd_test", Recipient: "989121234567", Type: "standard", Status: "accepted", Financial: "review", Provider: "candoo"}}}, "MessageSummaryReport": Summary{"total", "TOMAN", []SummaryBucket{{Period: at, Total: 1, Pending: 1}}}, "InboundMessagePage": InboundMessagePage{Items: []InboundItem{}}, "Problem": Problem{Type: "about:blank", Title: "Not Implemented", Status: 501, Code: "FINANCE_DISABLED", RequestID: "req"}}
+	unit, zero := int64(300), int64(0)
+	models := map[string]any{"AcceptedMessageResponse": SingleResponse{"req", at, a}, "AcceptedMessageBatchResponse": BatchResponse{"req", at, 1, []Accepted{a}}, "MessageDetail": Detail{ID: id, ClientID: "order-1", Sender: "snd_test", Recipient: "989121234567", Type: "standard", Status: "accepted", Verification: "provisional", Financial: "charged", ChargedAmountToman: &unit, RefundedAmountToman: &zero, Created: at}, "MessageLookupResponse": MessageLookupResponse{Items: []Detail{}}, "SenderList": SenderList{Items: []Sender{{"snd_test", "sms", "Test", "active"}}}, "MessageReportPage": MessageReportPage{Items: []ReportItem{{ID: id, ClientID: "order-1", Created: at, Sender: "snd_test", Recipient: "989121234567", Type: "standard", Status: "accepted", Financial: "charged", ChargedAmountToman: &unit, RefundedAmountToman: &zero, Provider: "candoo"}}}, "MessageSummaryReport": Summary{"total", "TOMAN", []SummaryBucket{{Period: at, Total: 1, Pending: 1}}}, "InboundMessagePage": InboundMessagePage{Items: []InboundItem{}}, "Problem": Problem{Type: "about:blank", Title: "Payment Required", Status: 402, Code: "INSUFFICIENT_BALANCE", RequestID: "req"}}
 	for n, v := range models {
 		got, e := json.Marshal(v)
 		if e != nil {
