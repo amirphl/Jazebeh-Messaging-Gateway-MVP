@@ -148,6 +148,9 @@ try:
         value = app[key]
         if len(value) < 64 or len(value) % 2 or not re.fullmatch(r'[0-9a-fA-F]+', value):
             raise ValueError(f'{key} must be hex encoding of at least 32 bytes')
+    master = app.get('PROVIDER_MASTER_KEY', '')
+    if not re.fullmatch(r'[0-9a-fA-F]{64}', master) or master.lower() in (app['API_KEY_PEPPER'].lower(), app['CURSOR_SECRET'].lower()):
+        raise ValueError('PROVIDER_MASTER_KEY must be an independent 32-byte hex secret')
     if any(marker in app.get('CANDOO_API_KEY', '').upper() for marker in ('YOUR_', 'PASTE', 'CHANGE_ME')):
         raise ValueError('CANDOO_API_KEY still contains a placeholder')
     url = urllib.parse.urlparse(app['CANDOO_BASE_URL'])
@@ -168,7 +171,7 @@ try:
     send = boolean(app, 'CANDOO_SEND_ENABLED')
     status = boolean(app, 'CANDOO_STATUS_ENABLED')
     inbound = boolean(app, 'CANDOO_INBOUND_ENABLED')
-    if send or status or inbound:
+    if inbound:
         require(app, 'CANDOO_API_KEY')
     if send and not status:
         raise ValueError('CANDOO_STATUS_ENABLED=true is required when sending is enabled')
@@ -192,12 +195,12 @@ try:
         raise ValueError('DATABASE_URL password does not match APP_DB_PASSWORD')
     if database_url.path.lstrip('/') != db['POSTGRES_DB']:
         raise ValueError('DATABASE_URL database does not match POSTGRES_DB')
-    print('true' if send else 'false', 'true' if status else 'false', 'true' if inbound else 'false', app['APP_PORT'])
+    print('true' if send else 'false', 'true' if status else 'false', 'true' if inbound else 'false', app['APP_PORT'], 'true' if app.get('CANDOO_API_KEY') else 'false')
 except (ValueError, KeyError, zoneinfo.ZoneInfoNotFoundError) as error:
     sys.exit(f'Environment validation failed: {error}')
 PY
 )
-read -r SEND_ENABLED STATUS_ENABLED INBOUND_ENABLED APP_PORT <<<"$ENV_SUMMARY"
+read -r SEND_ENABLED STATUS_ENABLED INBOUND_ENABLED APP_PORT HAS_ENV_KEY <<<"$ENV_SUMMARY"
 
 COMPOSE=(docker compose --project-name "$COMPOSE_PROJECT_NAME" -f compose.yaml -f deploy/production.yaml)
 "${COMPOSE[@]}" config --quiet
@@ -310,7 +313,7 @@ printf 'Backup created: %s\n' "$BACKUP_FILE"
 STEP="Apply embedded migrations with the advisory lock"
 "${COMPOSE[@]}" run --rm --no-deps app migrate
 
-if [[ $SEND_ENABLED == true || $STATUS_ENABLED == true || $INBOUND_ENABLED == true ]]; then
+if [[ $HAS_ENV_KEY == true && ( $SEND_ENABLED == true || $STATUS_ENABLED == true || $INBOUND_ENABLED == true ) ]]; then
   STEP="Verify direct provider access"
   "${COMPOSE[@]}" run --rm --no-deps app admin provider-balance >/dev/null
 fi
