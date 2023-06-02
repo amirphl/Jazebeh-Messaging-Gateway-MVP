@@ -1,6 +1,6 @@
-# Jazebeh Messaging Gateway — Go MVP
+# Jazebeh Messaging Gateway 1.1
 
-A small multi-customer SMS gateway for Candoo with one Go process, PostgreSQL as the database and durable queue, and two running Docker Compose services. The existing Nginx remains under your control; there is no replacement reverse proxy or web frontend. This is source code, not a prebuilt image. Read [verification and release gates](docs/VERIFICATION.md) before enabling real sending.
+Jazebeh is a prepaid multi-customer SMS gateway for Candoo. The default Compose deployment runs one Go application and one PostgreSQL database. PostgreSQL stores the queue, financial ledger and routing state. The existing Nginx remains under your control; there is no replacement reverse proxy or web frontend. This is source code, not a prebuilt image. Read [verification and release gates](docs/VERIFICATION.md) before enabling real sending.
 
 ```text
 Customers -- HTTPS / X-API-Key --> your existing Nginx
@@ -14,6 +14,14 @@ Customers -- HTTPS / X-API-Key --> your existing Nginx
                    +----------|--------------------------+
                               | HTTPS (Candoo API)
 ```
+
+**Before upgrading**, read [prepaid operations](docs/prepaid-operations.md). Preserve any existing master key. Every outbound customer needs an active sender, an exclusive enabled provider credential, a configured price and sufficient funds. Migration 005 removes the shared fallback.
+
+- [Known issues and release checks](docs/KNOWN-ISSUES.md) lists open defects, operational workarounds and verification criteria.
+- [Engineering reference](docs/prepaid-gateway.md) covers routing, the Candoo status and refund table, wallet guarantees and queue sizing.
+- [Verification record](docs/VERIFICATION.md) separates local live delivery, mock results and outstanding checks.
+- [Customer API in English](docs/customer-api-guide.md) · [راهنمای فارسی](docs/customer-api-guide.fa.md) · [Wire contract](docs/CONTRACT.md)
+- [Native local testing without Compose](docs/prepaid-operations.md#native-local-testing)
 
 ## 1. Start locally or on your server
 
@@ -39,13 +47,20 @@ Swagger UI: `http://127.0.0.1:8080/docs/` or `https://api.jazebeh.ir/docs/` afte
 
 ## 2. Create customers, keys and approved senders
 
+Every outbound customer needs an explicitly assigned, enabled provider credential. Run `./jazebeh admin provider-key-list` and set `PROVIDER_KEY_ID` to an available UUID. The entry labelled `global` is the environment credential and can only be assigned to one customer. See [credential registration and transfers](docs/prepaid-operations.md#private-credentials).
+
 For inbound SMS, follow the [customer setup and inbound verification runbook](docs/inbound-operations.md).
+
+For a new database, configure the environment key before startup or [register a dedicated key](docs/prepaid-operations.md#private-credentials) before running the examples. Choose an enabled credential with no current owner.
 
 The local admin CLI uses the same binary and database; no public admin routes. Customer IDs are UUIDs; sender IDs are opaque stable strings. The CLI outputs IDs to stdout, and only `key-issue` displays the new plaintext key (once). Never put the key into a URL or commit it to source control.
 
 ```sh
 # Capture the UUID, then issue a scoped credential.
 CUSTOMER=$(docker compose exec -T app /app/jazebeh admin customer-create --name 'Customer A')
+docker compose exec -T app /app/jazebeh admin provider-key-assign --customer "$CUSTOMER" --key "$PROVIDER_KEY_ID" --actor demo
+docker compose exec -T app /app/jazebeh admin customer-price-set --customer "$CUSTOMER" --amount 300 --actor demo
+docker compose exec -T app /app/jazebeh admin wallet-topup --customer "$CUSTOMER" --amount 30000 --actor demo --reason 'Development credit' --idempotency-key demo-credit-001
 docker compose exec -T app /app/jazebeh admin key-issue --customer "$CUSTOMER"
 
 # Replace this illustrative sender number with a real Candoo-approved number.
@@ -55,7 +70,7 @@ docker compose exec -T app /app/jazebeh admin sender-assign \
   --customer "$CUSTOMER" --sender "$SENDER"
 ```
 
-By default a key has all six documented scopes. To issue a send-only credential, use `--scopes messages:send`; use `--expires 2027-01-01T00:00:00Z` (or any future RFC3339 timestamp) for optional expiration. Multiple customers and multiple keys per customer are supported. Repeat the commands for the next customer, with their own sender assignments. Every assignment includes inbound receipt. A customer retains access to messages received during each of its ownership periods, including replies imported after transfer. Use `sender-reassign --sender ID --from-customer OLD_UUID --customer NEW_UUID` for an atomic handoff, or `sender-unassign` to leave the line unowned.
+By default a key has all six documented scopes. To issue a send-only credential, use `--scopes messages:send`; use `--expires 2027-01-01T00:00:00Z` (or any future RFC3339 timestamp) for optional expiration. Customers can have multiple gateway authentication keys. Each customer can have only one outbound provider credential at a time. Repeat the commands for the next customer, with their own sender assignments. Every assignment includes inbound receipt. A customer retains access to messages received during each of its ownership periods, including replies imported after transfer. Use `sender-reassign --sender ID --from-customer OLD_UUID --customer NEW_UUID` for an atomic handoff, or `sender-unassign` to leave the line unowned.
 
 Before upgrading a database that allowed shared senders, use this query to identify conflicting owners. Resolve each conflict with the approved owner before migration. The migration stops if any conflicts remain.
 
@@ -82,7 +97,16 @@ Other CLI commands (all after `docker compose exec -T app /app/jazebeh admin`):
 | `sender-disable`, `sender-enable` | `--sender ID` |
 | `unknown-list` | List unresolved/manual-review message IDs and provider correlation IDs |
 | `status-recheck` | `--message UUID`; schedules status lookup, never resends; safe to retry, active checks continue unchanged |
-| `provider-balance` | Operator-only Candoo account balance lookup (not customer wallet) |
+| `provider-balance` | Check Candoo credit for `--key UUID` or the environment account when omitted |
+| `provider-key-create`, `provider-key-list`, `provider-key-rotate` | Register, list or rotate provider credentials. Read secrets from protected standard input. |
+| `provider-key-assign`, `provider-key-unassign`, `provider-key-reassign` | Manage exclusive outbound ownership |
+| `provider-key-enable`, `provider-key-disable` | Resume or pause new dispatch decisions |
+| `customer-price-set`, `customer-price-show` | Configure or inspect the current unit price in TOMAN |
+| `wallet-topup`, `wallet-adjust` | Post an idempotent credit or signed correction |
+| `wallet-balance`, `wallet-ledger`, `wallet-reconcile` | Inspect an account or audit financial consistency across all customers |
+| `message-review` | Inspect one message, its charge and provider observations |
+
+See [operator commands and examples](docs/prepaid-operations.md#administration) for flags and safeguards.
 
 Administrative mutations are recorded in the database audit table. Disabling a customer/key/sender blocks new acceptance and access as applicable; already committed outbound work remains queued. Use `CANDOO_SEND_ENABLED=false` and restart the app to stop initiating new provider submissions. Do not delete accepted rows to cancel a send.
 
@@ -101,7 +125,7 @@ curl -sS -X POST "$BASE/messages" \
   -d "{\"client_message_id\":\"demo-1\",\"sender_id\":\"$SENDER\",\"recipient\":\"989121234567\",\"body\":\"Local test only\",\"message_type\":\"informational\"}"
 ```
 
-This returns HTTP 202 after the PostgreSQL transaction commits. The initial configuration leaves provider submission disabled: test messages are accepted into the persistent queue, not sent. Use a disposable development database when experimenting. Do not enable real sending on a database with synthetic test messages pending. Retries with the same idempotency key and equivalent request return the original result. A reused key with a different payload returns 409. The customer should store the returned UUID and use `GET /v1/messages/{message_id}`. See `openapi-mvp.yaml` for all request and response schemas, error codes, scopes and examples.
+With the prerequisites above, HTTP 202 means the database committed the full charge and queued the messages. With provider sending disabled, work stays queued and remains subject to validity expiry. Use a disposable development database when experimenting. Do not enable real sending on a database with synthetic test messages pending. Retries with the same idempotency key and equivalent request return the original result. A reused key with a different payload returns 409. The customer should store the returned UUID and use `GET /v1/messages/{message_id}`. See `openapi-mvp.yaml` for all request and response schemas, error codes, scopes and examples.
 
 `POST /v1/messages/lookup` returns fresh Candoo statuses rather than the stored snapshot: it accepts up to 100 total `message_ids` and `client_message_ids`, queries Candoo for every matched, submitted message, and returns an error instead of stale or partial data if any requested message cannot be freshly checked. Requesting a message that has not yet been submitted fails with `MESSAGE_NOT_SUBMITTED`; provider-side unavailability or unconfigured archive lookups return `503`. `GET /v1/messages/{message_id}` and the report endpoints continue to return stored gateway state.
 
@@ -115,8 +139,8 @@ This returns HTTP 202 after the PostgreSQL transaction commits. The initial conf
 | GET | `/reports/messages` | reports:read |
 | GET | `/reports/summary` | reports:read |
 | GET | `/inbound-messages` | inbound:read |
-| GET | `/account/balance` | account:read (501) |
-| GET | `/account/ledger` | account:read (501) |
+| GET | `/account/balance` | account:read |
+| GET | `/account/ledger` | account:read |
 
 For report calls, use required `from` and `to` RFC3339 timestamps; for summary also provide `granularity=day|week|month|total`. For example:
 
@@ -127,7 +151,7 @@ curl -sS -G "$BASE/reports/summary" -H "X-API-Key: $API_KEY" \
   --data-urlencode 'granularity=total'
 ```
 
-Use a current date range when testing actual data. For pagination, pass `next_cursor` unchanged, preserving filters. `include_body=true` includes body text only on the owning tenant's authorized report. The API never exposes Candoo's API key or another tenant's messages. Financial fields follow the documented MVP compatibility profile: no money is computed, required `financial_state=review` only, wallet/ledger endpoints return 501. See [contract notes](docs/CONTRACT.md).
+Use a current date range when testing actual data. For pagination, pass `next_cursor` unchanged, preserving filters. `include_body=true` includes body text only on the owning tenant's authorized report. The API never exposes Candoo's API key or another tenant's messages. The gateway charges the entire request at acceptance and returns HTTP 402 if funds are insufficient. See [wallet and provider administration](docs/prepaid-operations.md). See [contract notes](docs/CONTRACT.md).
 
 ### fish shell local canary
 
@@ -135,6 +159,9 @@ Fish uses `set NAME (command)` instead of `NAME=$(command)`, and `"$TEST_ID-idem
 
 ```fish
 set CUSTOMER (docker compose exec -T app /app/jazebeh admin customer-create --name 'Local test')
+docker compose exec -T app /app/jazebeh admin provider-key-assign --customer "$CUSTOMER" --key "$PROVIDER_KEY_ID" --actor demo
+docker compose exec -T app /app/jazebeh admin customer-price-set --customer "$CUSTOMER" --amount 300 --actor demo
+docker compose exec -T app /app/jazebeh admin wallet-topup --customer "$CUSTOMER" --amount 30000 --actor demo --reason 'Development credit' --idempotency-key demo-credit-001
 set KEY_OUTPUT (docker compose exec -T app /app/jazebeh admin key-issue --customer "$CUSTOMER" --scopes messages:send,messages:read,senders:read,reports:read)
 set KEY_ID (printf '%s\n' $KEY_OUTPUT | sed -n 's/^key_id=//p')
 set CUSTOMER_API_KEY (printf '%s\n' $KEY_OUTPUT | sed -n 's/^api_key=//p')
@@ -201,18 +228,20 @@ python3 scripts/check_message_status.py "$MESSAGE_ID" \
 ```
 
 Set `MESSAGE_ID` to the UUID printed for that message.
-The script prompts for the customer API key without displaying it, polls immediately and then every 10 seconds, and stops on a terminal status or timeout. It exits successfully only when the status is `delivered`; a rejection, review state, or timeout exits nonzero. The key needs the `messages:read` scope. For local testing, omit `--base` to use `http://127.0.0.1:8080`.
+Stored results generally update after 18 hours. Use fresh lookup for immediate diagnostics. The script prompts for the customer API key without displaying it, polls immediately and then every 10 seconds, and stops on a terminal status or timeout. It exits successfully only when the status is `delivered`; a rejection, review state, or timeout exits nonzero. The key needs the `messages:read` scope. For local testing, omit `--base` to use `http://127.0.0.1:8080`.
 
 To stop new provider submissions, set `CANDOO_SEND_ENABLED=false` in `.env.app` and recreate the app as shown below. Keep `CANDOO_STATUS_ENABLED=true` to continue reconciliation.
 
 ## 4. Enable Candoo safely
+
+For the status table and configurable 18-hour check, see [delivery rules](docs/prepaid-gateway.md#candoo-status-reference).
 
 The original provider document is `IT.WI.04.02`, supplied by the owner. The service uses `/api/v3.0.1/send`, active status by customerId (and messageId for the adapter), archived status by messageId/date, inbound messages and account balance. Each outbound provider message has a persistent numeric correlation ID. A separate configured Candoo account is strongly preferred; if other systems share the account, coordinate a non-overlapping `customerId` range. The `CANDOO_CORRELATION_START` setting applies only during the first migration; `0` chooses a large random initial range. Preserve the sequence on backup/restore and future migration.
 
 Before enabling provider traffic, edit `.env.app` securely and verify:
 
 - `CANDOO_BASE_URL`: the exact approved endpoint origin, HTTPS.
-- `CANDOO_API_KEY`: actual provider credential, never share with customers.
+- `CANDOO_API_KEY`: optional environment credential for exclusive assignment, required for inbound polling. Never share with customers.
 - `CANDOO_MESSAGES_PER_SECOND` and `CANDOO_REQUESTS_PER_SECOND`: confirmed contracted send limits, both required and strictly positive when enabled. No guessed production values are supplied.
 - `CANDOO_STATUS_REQUESTS_PER_SECOND`, `CANDOO_INBOUND_REQUESTS_PER_SECOND`: confirmed separate limits before enabling the respective jobs; reserve headroom if Candoo imposes an overall cap.
 - `CANDOO_TIMEZONE`: confirmed archive/date and inbound timestamp timezone, proposed `Asia/Tehran` until verified.
@@ -225,7 +254,7 @@ Enable status and inbound as needed, and only after sandbox confirmation set `CA
 docker compose up -d --no-deps --force-recreate app
 ```
 
-The provider rate limit is independent of ingress. Send batches are at most 100 and no larger than the configured messages-per-second cap. Each provider pacer waits one full rate window after process startup. Timeouts after possible transmission, partial/missing responses, unknown HTTP/provider errors and restarts in `submitting` become reconciliation jobs. The app only retries automatically when the transport indicates a safe pre-transmission failure, using bounded exponential backoff and jitter; a shared cooldown limits calls during provider errors and honors a valid provider `Retry-After`. It never uses `NOT FOUND` as permission to resend. Unsubmitted messages whose nonzero validity period has elapsed are marked for manual review and cannot be claimed for sending. No automatic provider failover. Provider semantics must still be verified with actual sandbox responses.
+The provider rate limit is independent of ingress. Send batches are at most 100 and no larger than the configured messages-per-second cap. Each provider pacer waits one full rate window after process startup. Timeouts after possible transmission, partial/missing responses, unknown HTTP/provider errors and restarts in `submitting` become reconciliation jobs. The app only retries automatically when the transport indicates a safe pre-transmission failure, using bounded exponential backoff and jitter; PostgreSQL shares cooldowns across replicas for each credential version and operation, honoring a valid provider `Retry-After`. It never uses `NOT FOUND` as permission to resend. Unsubmitted messages whose nonzero validity period has elapsed fail locally and receive a refund if billed. No automatic provider failover. Provider semantics must still be verified with actual sandbox responses.
 
 ## 5. Runtime and performance
 
@@ -250,7 +279,7 @@ Initial values for your 12 GB RAM / 24+ core server:
 | Verify-after window | 60 minutes (15–120 configurable) |
 | Go soft memory target | 1400 MiB |
 
-CPU is not hard-pinned. Raise concurrency or pool size only after measurement. At low traffic, the queue polling interval is the batching window; it is configurable. Provider-specific rate limits are in-memory and shared within the sole process, not per worker. Ingress IP/key limits are independent request-rate buckets; no quotas or finance. A DB advisory lock prevents two ordinary app instances from running their own provider send limiters on the same DB. No multi-instance support or HA is claimed. The initial throughput goal is 2,000 accepted messages/second for batches; no guarantee is claimed without real benchmarks.
+CPU is not hard-pinned. Raise concurrency or pool size only after measurement. At low traffic, the queue polling interval is the batching window; it is configurable. An advisory lock elects one worker leader. All HTTP replicas can accept requests. Ingress and fresh lookup limits are local to each process. The initial throughput goal is 2,000 accepted messages/second for batches; no guarantee is claimed without real benchmarks.
 
 The queue high-water check is periodic, not a transactional hard quota; it can overshoot briefly by concurrent accepts. Set `MAX_PENDING_JOBS` and `MAX_DATABASE_BYTES` to keep safe headroom. Admission closure rejects new messages with 503 but permits idempotent replays. The physical disk/WAL budget remains an operator responsibility. Do not disable PostgreSQL `fsync`, `synchronous_commit` or full-page writes to improve benchmark scores.
 
@@ -274,6 +303,7 @@ For a comprehensive local canary, use `scripts/test-local.sh` with a running, fu
 # Replace both numbers, and run only after confirming the recipient and three-message canary.
 env TEST_RECIPIENT=989121234567 \
   TEST_SENDER_NUMBER=982142750000 \
+  TEST_PROVIDER_KEY_ID="$PROVIDER_KEY_ID" \
   CONFIRM_REAL_SMS=I_OWN_THE_RECIPIENT \
   bash scripts/test-local.sh
 ```
@@ -338,8 +368,8 @@ After each deployment, run the round-trip check from the checkout. Use the publi
 python3 scripts/production-canary.py --base https://api.jazebeh.ir --end-to-end --poll-seconds 600 --reply-seconds 600
 ```
 
-1. Have both phones available and use an active test customer with an assigned two-way service number. Sending, status checks and inbound polling must be enabled. The customer key needs `senders:read`, `messages:send`, `messages:read`, `reports:read` and `inbound:read`. The script prompts privately for the key. Enter the gateway sender ID and two distinct mobile numbers in `989XXXXXXXXX` format.
-2. Check the target origin and enter `SEND TWO` to authorize one billable outbound SMS per phone. The script replays each acceptance with the same idempotency key and verifies the returned message ID. It polls stored status, requests fresh provider status by client message ID, and checks both messages and the delivered count in reports filtered to this run.
+1. Have both phones available and use a priced, funded test customer with an exclusive enabled credential and an assigned two-way service number. Confirm replies reach the environment account used for inbound polling. Sending, status checks and inbound polling must be enabled. The customer key needs `senders:read`, `messages:send`, `messages:read`, `reports:read` and `inbound:read`. The script prompts privately for the key. Enter the gateway sender ID and two distinct mobile numbers in `989XXXXXXXXX` format.
+2. Check the target origin and enter `SEND TWO` to authorize one billable outbound SMS per phone. The script replays each acceptance with the same idempotency key and verifies the returned message ID. It polls stored status, requests fresh provider status by client message ID, and checks both charged messages in reports. Stored delivery results normally arrive after 18 hours.
 3. As soon as each SMS arrives, reply **from that same phone** to the assigned service number. Send only the code printed in that phone’s SMS, preserving case. You may send both replies while the delivery checks are still running. Inbound imports are asynchronous. The script polls for each phone separately and matches the sender ID, originating number and reply text.
 4. Record the exit status and the private record path. `END-TO-END PASS` means both deliveries, both reports and both replies were observed. A missing reply, unsuccessful delivery, failed API check or timeout produces a nonzero exit. The two timeouts cover separate stages. For an empty inbox check the receiving service number, the sender ownership period and the inbound worker checkpoint using the [inbound operations runbook](docs/inbound-operations.md).
 
@@ -359,4 +389,4 @@ For a health-only check, omit both mode flags. For the existing outbound-only ch
 - `Dockerfile`, `compose.yaml`, `deploy/`, `.env.*.example`: two-service deployment.
 - `IMPLEMENTATION-SPEC.md`: original approved design baseline; the implementation-specific deviations and unverified gates in `docs/VERIFICATION.md` take precedence where they differ.
 
-The MVP intentionally omits Kafka, Redis, ORM/GORM, wallets, refunds, webhooks, WebSockets, messenger APIs, HA and monitoring infrastructure. It does not promise exactly-once provider delivery or measured production throughput. The source preserves the customer API contract and has a small provider interface for future changes. See [verification](docs/VERIFICATION.md) and [contract](docs/CONTRACT.md) for precise limitations.
+The MVP intentionally omits Kafka, Redis, ORM/GORM, webhooks, WebSockets, messenger APIs, HA and monitoring infrastructure. It does not promise exactly-once provider delivery or measured production throughput. The source preserves the customer API contract and has a small provider interface for future changes. See [verification](docs/VERIFICATION.md) and [contract](docs/CONTRACT.md) for precise limitations.
