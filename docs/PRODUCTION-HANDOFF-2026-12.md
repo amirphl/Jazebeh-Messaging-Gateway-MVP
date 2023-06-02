@@ -2,6 +2,12 @@
 
 This records observations supplied during the December 16 deployment session. It is not a live inventory: verify the current containers, image, configuration, network addresses, and service health before taking action. Do not put credentials, phone numbers, customer keys, or message contents in this document.
 
+## December 30 update for the next rollout
+
+Review the [known issues and release checks](KNOWN-ISSUES.md) for current risks, workarounds and acceptance criteria.
+
+The [1.1 verification record](VERIFICATION.md) covers a separate local environment. This session did not deploy 1.1 to production. Follow the [prepaid upgrade runbook](prepaid-operations.md) before upgrading. Migration 005 requires explicit exclusive assignments even for the environment key. Migration 006 binds the database to the existing provider master key, isolates cooldowns and restores recorded conflicts to manual review. Check sender ownership, pricing and funding before opening admission.
+
 ## Deployment and recovery
 
 - The Ubuntu checkout was `/srv/Jazebeh-Messaging-Gateway-MVP`, Compose project `jazebeh-messaging-gateway-mvp`. The host also runs the Yamata stack and other containers. The gateway app was bound to host `127.0.0.1:8080`; PostgreSQL had no published host port.
@@ -26,5 +32,5 @@ This records observations supplied during the December 16 deployment session. It
 ## Message and provider behavior
 
 - Customers supply a per-customer unique `client_message_id` and an idempotency key; the gateway generates a globally unique database message UUID. Matching retries using the same idempotency key return the original result. Reusing the client ID with a new key conflicts; reusing an idempotency key for a different request conflicts. Customer queries are tenant-scoped.
-- Status queries return the gateway's stored state, not an immediate Candoo lookup. Verified final states stop automatic polling; an operator may schedule `status-recheck` without resending. Records are retained by the current MVP, subject to storage, backup, and availability limits.
+- Message detail and reports return stored state. In 1.1, `POST /v1/messages/lookup` obtains fresh observations without settlement. Verified final states stop automatic polling; an operator may schedule `status-recheck` without resending. Records are retained by the current MVP, subject to storage, backup, and availability limits.
 - Provider response shapes, contracted rates, timezone, archive lookup semantics, and inbound behavior require provider/sandbox confirmation. Never infer a safe live rate from server core count. Changing `CANDOO_CORRELATION_START` after the initial migration does not reseed the existing sequence; coordinate ranges when sharing the provider account.
