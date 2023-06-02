@@ -8,6 +8,8 @@ dc=(docker compose --project-name jazebeh-messaging-gateway-mvp -f compose.yaml 
 admin() { "${dc[@]}" exec -T app /app/jazebeh admin "$@"; }
 ```
 
+Inbound polling uses the environment account. An outbound provider assignment does not start another inbox poller. For an outbound or two-way test, also complete [provider assignment, pricing and funding](prepaid-operations.md) and verify that the environment account can see replies to this line.
+
 ## 1. Create the customer and assign the receiving line
 
 Confirm with Candoo that the service number receives SMS and with the operator that this customer owns it. Check existing records before creating new ones.
