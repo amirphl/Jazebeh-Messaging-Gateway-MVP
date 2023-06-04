@@ -11,3 +11,6 @@ swagger/swagger-ui*.js
 swagger/swagger-ui*.css
 
 __pycache__/
+.env.admin
+.env.operator
+deploy/admin-location.conf
