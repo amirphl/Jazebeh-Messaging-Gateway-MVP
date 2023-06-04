@@ -7,3 +7,4 @@ backups/
 coverage.out
 jazebeh
 canary-*.json
+deploy/admin-location.conf
