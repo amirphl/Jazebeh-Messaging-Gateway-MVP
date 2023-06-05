@@ -14,17 +14,27 @@ import (
 )
 
 func (s *Store) mutation(ctx context.Context, op, id, sql string, args ...any) error {
-	tx, e := s.pool.Begin(ctx)
+	tx, e := s.beginOperation(ctx)
 	if e != nil {
 		return e
 	}
 	defer rollback(tx)
-	tag, e := tx.Exec(ctx, sql, args...)
-	if e != nil {
-		return e
-	}
-	if tag.RowsAffected() != 1 {
-		return errors.New("operation affected no rows")
+	// PG18 returns the locked row versions from the mutation itself. Expose
+	// only state flags in audit data, never full key or customer records.
+	if s.adminTx != nil && (strings.HasSuffix(op, "-enable") || strings.HasSuffix(op, "-disable") || op == "key-revoke") {
+		var before, after bool
+		if err := tx.QueryRow(ctx, sql+" RETURNING old.active,new.active", args...).Scan(&before, &after); err != nil {
+			return err
+		}
+		s.recordChange("active", before, after)
+	} else {
+		tag, e := tx.Exec(ctx, sql, args...)
+		if e != nil {
+			return e
+		}
+		if tag.RowsAffected() != 1 {
+			return problem(404, "RESOURCE_NOT_FOUND", "Record not found.")
+		}
 	}
 	if _, e = tx.Exec(ctx, `INSERT INTO admin_audit(operation,object_id) VALUES($1,$2)`, op, id); e != nil {
 		return e
@@ -34,7 +44,7 @@ func (s *Store) mutation(ctx context.Context, op, id, sql string, args ...any) e
 
 // Serialize ownership changes with inbound imports on the same sender row.
 func (s *Store) changeSenderOwner(ctx context.Context, op, sender, customer, previous string) error {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.beginOperation(ctx)
 	if err != nil {
 		return err
 	}
@@ -48,6 +58,11 @@ func (s *Store) changeSenderOwner(ctx context.Context, op, sender, customer, pre
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
+	nextOwner := customer
+	if op == "sender-unassign" {
+		nextOwner = ""
+	}
+	s.recordChange("customer", owner, nextOwner)
 	var boundary time.Time
 	if err = tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&boundary); err != nil {
 		return err
@@ -83,7 +98,7 @@ func (s *Store) changeSenderOwner(ctx context.Context, op, sender, customer, pre
 }
 
 func (s *Store) statusRecheck(ctx context.Context, id string) error {
-	tx, e := s.pool.Begin(ctx)
+	tx, e := s.beginOperation(ctx)
 	if e != nil {
 		return e
 	}
@@ -157,50 +172,104 @@ func admin(ctx context.Context, s *Store, c Config, args []string) error {
 	if e := f.Parse(args[1:]); e != nil || f.NArg() != 0 {
 		return errors.New("invalid admin arguments")
 	}
+	in := operationInput{Customer: *customer, Name: *name, Sender: *sender, Number: *number, Label: *label, Key: *keyID, Scopes: *scopeList, Expires: *expiry, Previous: *previous, Message: *message, Amount: *amount, Reason: *reason, Idempotency: *idem, Original: *original}
+	if cmd == "provider-key-create" || cmd == "provider-key-rotate" {
+		b, e := io.ReadAll(io.LimitReader(os.Stdin, 4097))
+		if e != nil || len(b) > 4096 {
+			return errors.New("invalid secret")
+		}
+		in.Secret = string(b)
+	}
+	out, e := s.operate(ctx, nil, cmd, *actor, in)
+	if e == nil && out.APIKey != "" {
+		fmt.Fprintf(os.Stdout, "key_id=%s\napi_key=%s\n", out.ID, out.APIKey)
+	} else if e == nil && out.ID != "" {
+		fmt.Println(out.ID)
+	}
+	return e
+}
+
+type operationInput struct {
+	Customer, Name, Sender, Number, Label, Key, Scopes, Expires, Previous, Message, Reason, Idempotency, Original, Secret string
+	Amount                                                                                                                int64
+}
+type operationResult struct {
+	change   map[string]any
+	Replayed bool   `json:"replayed,omitempty"`
+	ID       string `json:"id,omitempty"`
+	APIKey   string `json:"api_key,omitempty"`
+}
+
+func (s *Store) beginOperation(ctx context.Context) (pgx.Tx, error) {
+	if s.adminTx != nil {
+		return s.adminTx.Begin(ctx)
+	}
+	return s.pool.Begin(ctx)
+}
+func (s Store) operate(ctx context.Context, tx pgx.Tx, cmd, actor string, in operationInput) (operationResult, error) {
+	var out operationResult
+	s.adminTx = tx
+	s.result = &out
+	err := s.executeOperation(ctx, cmd, actor, in)
+	return out, err
+}
+func (s *Store) executeOperation(ctx context.Context, cmd, actor string, in operationInput) error {
+	customer, name, sender, number, label, keyID, scopeList, expiry, previous, message, amount, reason, idem, original := in.Customer, in.Name, in.Sender, in.Number, in.Label, in.Key, in.Scopes, in.Expires, in.Previous, in.Message, in.Amount, in.Reason, in.Idempotency, in.Original
+	c := s.cfg
 	needCustomer := func() error {
-		if !uuidRE.MatchString(*customer) {
+		if !uuidRE.MatchString(customer) {
 			return errors.New("--customer UUID required")
 		}
 		return nil
 	}
 	if strings.HasPrefix(cmd, "provider-key-") {
-		return s.manageCredential(ctx, cmd, *keyID, *label, *customer, *previous, *actor)
+		return s.credentialOperation(ctx, cmd, keyID, label, customer, previous, actor, in.Secret)
 	}
 	switch cmd {
 	case "customer-price-set", "wallet-adjust", "wallet-topup":
-		return s.financialCommand(ctx, cmd, *customer, *actor, *reason, *idem, *original, *amount)
+		return s.financialCommand(ctx, cmd, customer, actor, reason, idem, original, amount)
 	case "customer-price-show":
-		return s.list(ctx, `SELECT unit_price_toman,effective_from FROM customer_message_prices WHERE customer_id=$1 AND effective_until IS NULL`, *customer)
+		return s.list(ctx, `SELECT unit_price_toman,effective_from FROM customer_message_prices WHERE customer_id=$1 AND effective_until IS NULL`, customer)
 	case "wallet-balance":
-		return s.list(ctx, `SELECT balance_toman,updated_at FROM customer_wallets WHERE customer_id=$1`, *customer)
+		return s.list(ctx, `SELECT balance_toman,updated_at FROM customer_wallets WHERE customer_id=$1`, customer)
 	case "wallet-ledger":
-		return s.list(ctx, `SELECT * FROM wallet_ledger WHERE customer_id=$1 ORDER BY sequence DESC`, *customer)
+		return s.list(ctx, `SELECT * FROM wallet_ledger WHERE customer_id=$1 ORDER BY sequence DESC`, customer)
 	case "wallet-reconcile":
 		return s.reconcile(ctx)
 	case "message-review":
-		return s.list(ctx, `SELECT m.id,m.customer_id,m.status,m.verification_state,m.financial_state,m.finalization_reason,a.charge_entry_id,a.amount_toman,h.observed_at,h.provider_code,h.normalized_state FROM messages m LEFT JOIN message_charges a ON a.message_id=m.id LEFT JOIN status_history h ON h.message_id=m.id WHERE m.id=$1 ORDER BY h.id`, *message)
+		return s.list(ctx, `SELECT m.id,m.customer_id,m.status,m.verification_state,m.financial_state,m.finalization_reason,a.charge_entry_id,a.amount_toman,h.observed_at,h.provider_code,h.normalized_state FROM messages m LEFT JOIN message_charges a ON a.message_id=m.id LEFT JOIN status_history h ON h.message_id=m.id WHERE m.id=$1 ORDER BY h.id`, message)
+	case "customer-rename":
+		if !bounded(name, 1, 128) || !uuidRE.MatchString(customer) {
+			return errors.New("invalid customer")
+		}
+		return s.mutation(ctx, cmd, customer, "UPDATE customers SET name=$2 WHERE id=$1", customer, name)
 	case "customer-create":
-		if !bounded(*name, 1, 128) {
+		if !bounded(name, 1, 128) {
 			return errors.New("--name required")
 		}
 		id := uuid()
-		if e := s.mutation(ctx, cmd, id, `INSERT INTO customers(id,name) VALUES($1,$2)`, id, *name); e != nil {
+		if e := s.mutation(ctx, cmd, id, `INSERT INTO customers(id,name) VALUES($1,$2)`, id, name); e != nil {
 			return e
 		}
-		fmt.Println(id)
+		s.result.ID = id
 		return nil
 	case "customer-disable", "customer-enable":
 		if e := needCustomer(); e != nil {
 			return e
 		}
-		return s.mutation(ctx, cmd, *customer, `UPDATE customers SET active=$2 WHERE id=$1`, *customer, cmd == "customer-enable")
+		return s.mutation(ctx, cmd, customer, `UPDATE customers SET active=$2 WHERE id=$1`, customer, cmd == "customer-enable")
 	case "customer-list":
 		return s.list(ctx, `SELECT id::text,name,active,created_at FROM customers ORDER BY created_at`)
 	case "key-issue":
+		if s.adminTx == nil {
+			if err := s.checkPepper(ctx, nil); err != nil {
+				return err
+			}
+		}
 		if e := needCustomer(); e != nil {
 			return e
 		}
-		ss := strings.Split(*scopeList, ",")
+		ss := strings.Split(scopeList, ",")
 		seen := map[string]bool{}
 		for _, v := range ss {
 			if !scopes[v] || seen[v] {
@@ -209,8 +278,8 @@ func admin(ctx context.Context, s *Store, c Config, args []string) error {
 			seen[v] = true
 		}
 		var exp *time.Time
-		if *expiry != "" {
-			v, e := time.Parse(time.RFC3339, *expiry)
+		if expiry != "" {
+			v, e := time.Parse(time.RFC3339, expiry)
 			if e != nil || !v.After(time.Now()) {
 				return errors.New("--expires must be a future RFC3339 timestamp")
 			}
@@ -218,73 +287,74 @@ func admin(ctx context.Context, s *Store, c Config, args []string) error {
 		}
 		p, k := newKey()
 		id := uuid()
-		if e := s.mutation(ctx, cmd, id, `INSERT INTO api_keys(id,customer_id,prefix,digest,scopes,expires_at) VALUES($1,$2,$3,$4,$5,$6)`, id, *customer, p, digest(c.Pepper, k), ss, exp); e != nil {
+		if e := s.mutation(ctx, cmd, id, `INSERT INTO api_keys(id,customer_id,prefix,digest,scopes,expires_at) VALUES($1,$2,$3,$4,$5,$6)`, id, customer, p, digest(c.Pepper, k), ss, exp); e != nil {
 			return e
 		}
-		fmt.Fprintf(os.Stdout, "key_id=%s\napi_key=%s\n", id, k)
+		s.result.ID = id
+		s.result.APIKey = k
 		return nil
 	case "key-revoke":
-		if !uuidRE.MatchString(*keyID) {
+		if !uuidRE.MatchString(keyID) {
 			return errors.New("--key UUID required")
 		}
-		return s.mutation(ctx, cmd, *keyID, `UPDATE api_keys SET active=false WHERE id=$1`, *keyID)
+		return s.mutation(ctx, cmd, keyID, `UPDATE api_keys SET active=false WHERE id=$1`, keyID)
 	case "key-list":
 		if e := needCustomer(); e != nil {
 			return e
 		}
-		return s.list(ctx, `SELECT id::text,prefix,scopes,active,expires_at,created_at FROM api_keys WHERE customer_id=$1 ORDER BY created_at`, *customer)
+		return s.list(ctx, `SELECT id::text,prefix,scopes,active,expires_at,created_at FROM api_keys WHERE customer_id=$1 ORDER BY created_at`, customer)
 	case "sender-create":
-		if !sourceRE.MatchString(*number) || !bounded(*label, 1, 128) {
+		if !sourceRE.MatchString(number) || !bounded(label, 1, 128) {
 			return errors.New("--number (98 format) and --label required")
 		}
 		id := "snd_" + randomHex(12)
-		if *sender != "" {
-			id = *sender
+		if sender != "" {
+			id = sender
 		}
 		if !bounded(id, 1, 64) {
 			return errors.New("invalid sender ID")
 		}
-		if e := s.mutation(ctx, cmd, id, `INSERT INTO senders(id,service_number,label) VALUES($1,$2,$3)`, id, *number, *label); e != nil {
+		if e := s.mutation(ctx, cmd, id, `INSERT INTO senders(id,service_number,label) VALUES($1,$2,$3)`, id, number, label); e != nil {
 			return e
 		}
-		fmt.Println(id)
+		s.result.ID = id
 		return nil
 	case "sender-assign", "sender-unassign", "sender-reassign":
 		if e := needCustomer(); e != nil {
 			return e
 		}
-		if !bounded(*sender, 1, 64) {
+		if !bounded(sender, 1, 64) {
 			return errors.New("--sender required")
 		}
 		if cmd == "sender-unassign" {
-			*previous = *customer
+			previous = customer
 		}
-		if cmd == "sender-reassign" && (!uuidRE.MatchString(*previous) || strings.EqualFold(*previous, *customer)) {
+		if cmd == "sender-reassign" && (!uuidRE.MatchString(previous) || strings.EqualFold(previous, customer)) {
 			return errors.New("sender-reassign requires a distinct --from-customer UUID")
 		}
-		return s.changeSenderOwner(ctx, cmd, *sender, strings.ToLower(*customer), strings.ToLower(*previous))
+		return s.changeSenderOwner(ctx, cmd, sender, strings.ToLower(customer), strings.ToLower(previous))
 	case "sender-disable", "sender-enable":
-		return s.mutation(ctx, cmd, *sender, `UPDATE senders SET active=$2 WHERE id=$1`, *sender, cmd == "sender-enable")
+		return s.mutation(ctx, cmd, sender, `UPDATE senders SET active=$2 WHERE id=$1`, sender, cmd == "sender-enable")
 	case "sender-list":
 		return s.list(ctx, `SELECT id,service_number,label,active FROM senders ORDER BY id`)
 	case "sender-assignments":
 		if e := needCustomer(); e != nil {
 			return e
 		}
-		return s.list(ctx, `SELECT sender_id,enabled,inbound_enabled,valid_from,valid_until FROM customer_senders WHERE customer_id=$1 ORDER BY sender_id,valid_from,assignment_id`, *customer)
+		return s.list(ctx, `SELECT sender_id,enabled,inbound_enabled,valid_from,valid_until FROM customer_senders WHERE customer_id=$1 ORDER BY sender_id,valid_from,assignment_id`, customer)
 	case "status-recheck":
-		if !uuidRE.MatchString(*message) {
+		if !uuidRE.MatchString(message) {
 			return errors.New("--message UUID required")
 		}
-		return s.statusRecheck(ctx, *message)
+		return s.statusRecheck(ctx, message)
 	case "unknown-list":
 		return s.list(ctx, `SELECT id::text,customer_id::text,provider_customer_id,status,created_at,submitted_at FROM messages WHERE status IN ('submission_unknown','manual_review') OR verification_state='manual_review' ORDER BY created_at LIMIT 1000`)
 	case "provider-balance":
 		client := newCandoo(c)
 		defer client.client.CloseIdleConnections()
-		if *keyID != "" {
+		if keyID != "" {
 			var version string
-			if err := s.pool.QueryRow(ctx, `SELECT id::text FROM provider_versions WHERE credential_id=$1 AND retired_at IS NULL`, *keyID).Scan(&version); err != nil {
+			if err := s.businessReader().QueryRow(ctx, `SELECT id::text FROM provider_versions WHERE credential_id=$1 AND retired_at IS NULL`, keyID).Scan(&version); err != nil {
 				return err
 			}
 			var err error
@@ -299,9 +369,24 @@ func admin(ctx context.Context, s *Store, c Config, args []string) error {
 		if e != nil {
 			return e
 		}
-		fmt.Println(v)
+		s.result.ID = v.String()
 		return nil
 	default:
 		return errors.New("unknown admin command")
+	}
+}
+
+func (s *Store) businessReader() interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+} {
+	if s.adminTx != nil {
+		return s.adminTx
+	}
+	return s.pool
+}
+
+func (s *Store) recordChange(field string, before, after any) {
+	if s.result != nil {
+		s.result.change = map[string]any{"field": field, "before": before, "after": after}
 	}
 }
