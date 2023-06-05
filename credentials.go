@@ -6,9 +6,6 @@ import (
 	"crypto/cipher"
 	"crypto/hmac"
 	"errors"
-	"fmt"
-	"io"
-	"os"
 	"strings"
 	"time"
 
@@ -110,6 +107,7 @@ func (s *Store) saveVersion(ctx context.Context, tx pgx.Tx, key, secret string) 
 		return e
 	}
 	id := uuid()
+	s.recordChange("version", previousID, id)
 	_, e = tx.Exec(ctx, `INSERT INTO provider_versions(id,credential_id,encrypted_secret,fingerprint) VALUES($1,$2,$3,$4)`, id, key, vault.Seal(nil, nil, []byte(secret), []byte(key+id)), fp)
 	return e
 }
@@ -151,7 +149,7 @@ func (s *Store) providerVersion(ctx context.Context, client *Candoo, version str
 	}
 	var key string
 	var data []byte
-	if e := s.pool.QueryRow(ctx, `SELECT credential_id::text,encrypted_secret FROM provider_versions WHERE id=$1`, version).Scan(&key, &data); e != nil {
+	if e := s.businessReader().QueryRow(ctx, `SELECT credential_id::text,encrypted_secret FROM provider_versions WHERE id=$1`, version).Scan(&key, &data); e != nil {
 		return nil, e
 	}
 	vault, e := s.cfg.vault()
@@ -168,6 +166,9 @@ func (s *Store) providerVersion(ctx context.Context, client *Candoo, version str
 }
 
 func (s *Store) manageCredential(ctx context.Context, op, key, label, customer, previous, actor string) error {
+	return s.credentialOperation(ctx, op, key, label, customer, previous, actor, "")
+}
+func (s *Store) credentialOperation(ctx context.Context, op, key, label, customer, previous, actor, secret string) error {
 	if op == "provider-key-list" {
 		return s.list(ctx, `SELECT k.id::text,k.label,k.enabled,a.customer_id::text FROM provider_credentials k JOIN provider_versions v ON v.credential_id=k.id AND v.retired_at IS NULL LEFT JOIN provider_credential_assignments a ON a.credential_id=k.id AND a.unassigned_at IS NULL ORDER BY k.label`)
 	}
@@ -175,15 +176,14 @@ func (s *Store) manageCredential(ctx context.Context, op, key, label, customer, 
 		return errors.New("actor required")
 	}
 	key = strings.ToLower(key)
-	secret := ""
+
 	if op == "provider-key-create" || op == "provider-key-rotate" {
-		b, e := io.ReadAll(io.LimitReader(os.Stdin, 4097))
-		secret = strings.TrimSpace(string(b))
-		if e != nil || len(b) > 4096 || secret == "" || strings.ContainsAny(secret, "\r\n") {
+		secret = strings.TrimSpace(secret)
+		if len(secret) > 4096 || secret == "" || strings.ContainsAny(secret, "\r\n") {
 			return errors.New("invalid secret")
 		}
 	}
-	tx, e := s.pool.Begin(ctx)
+	tx, e := s.beginOperation(ctx)
 	if e != nil {
 		return e
 	}
@@ -225,8 +225,17 @@ func (s *Store) manageCredential(ctx context.Context, op, key, label, customer, 
 	case "provider-key-create", "provider-key-rotate":
 		e = s.saveVersion(ctx, tx, key, secret)
 	case "provider-key-enable", "provider-key-disable":
-		_, e = tx.Exec(ctx, `UPDATE provider_credentials SET enabled=$2 WHERE id=$1`, key, op == "provider-key-enable")
+		var old, newState bool
+		e = tx.QueryRow(ctx, `UPDATE provider_credentials SET enabled=$2 WHERE id=$1 RETURNING old.enabled,new.enabled`, key, op == "provider-key-enable").Scan(&old, &newState)
+		s.recordChange("enabled", old, newState)
 	case "provider-key-unassign", "provider-key-reassign", "provider-key-assign":
+		previousOwner, nextOwner := "", customer
+		if op == "provider-key-unassign" {
+			previousOwner, nextOwner = customer, ""
+		} else if op == "provider-key-reassign" {
+			previousOwner = previous
+		}
+		s.recordChange("customer", previousOwner, nextOwner)
 		var handoff *time.Time
 		if op != "provider-key-assign" {
 			if op == "provider-key-unassign" {
@@ -235,7 +244,7 @@ func (s *Store) manageCredential(ctx context.Context, op, key, label, customer, 
 			err := tx.QueryRow(ctx, `UPDATE provider_credential_assignments SET unassigned_at=clock_timestamp()
  WHERE credential_id=$1 AND customer_id=$2 AND unassigned_at IS NULL RETURNING unassigned_at`, key, previous).Scan(&handoff)
 			if errors.Is(err, pgx.ErrNoRows) {
-				return errors.New("owner mismatch")
+				return problem(409, "PROVIDER_OWNER_MISMATCH", "Unexpected provider owner.")
 			}
 			if err != nil {
 				return err
@@ -254,7 +263,9 @@ func (s *Store) manageCredential(ctx context.Context, op, key, label, customer, 
 		return e
 	}
 	if e = tx.Commit(ctx); e == nil {
-		fmt.Println(key)
+		if s.result != nil {
+			s.result.ID = key
+		}
 	}
 	return e
 }
