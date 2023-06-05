@@ -49,8 +49,10 @@ func dbError(err error) error {
 }
 
 type Store struct {
-	pool *pgxpool.Pool
-	cfg  Config
+	pool    *pgxpool.Pool
+	adminTx pgx.Tx
+	result  *operationResult
+	cfg     Config
 }
 
 func openStore(ctx context.Context, c Config) (*Store, error) {
@@ -76,7 +78,7 @@ func openStore(ctx context.Context, c Config) (*Store, error) {
 		p.Close()
 		return nil, errors.New("database unavailable")
 	}
-	return &Store{p, c}, nil
+	return &Store{pool: p, cfg: c}, nil
 }
 func rollback(tx pgx.Tx) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -140,6 +142,9 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 	}
 	if e = s.checkMaster(ctx, tx, true); e != nil {
+		return e
+	}
+	if e = s.checkPepper(ctx, tx); e != nil {
 		return e
 	}
 	if e = s.syncGlobal(ctx, tx); e != nil {
@@ -365,4 +370,26 @@ func (s *Store) acceptOnce(ctx context.Context, a Auth, op, key, requestID strin
 		return nil, e
 	}
 	return out, nil
+}
+
+// Only the gateway migration transaction may establish the expected pepper.
+func (s *Store) checkPepper(ctx context.Context, bootstrap pgx.Tx) error {
+	expected := digest(s.cfg.Pepper, "jazebeh/api-key-pepper/v1")
+	var db interface {
+		QueryRow(context.Context, string, ...any) pgx.Row
+	} = s.pool
+	if bootstrap != nil {
+		if _, e := bootstrap.Exec(ctx, "INSERT INTO gateway_pepper_check(verifier) VALUES($1) ON CONFLICT DO NOTHING", expected); e != nil {
+			return e
+		}
+		db = bootstrap
+	}
+	var stored []byte
+	if e := db.QueryRow(ctx, "SELECT verifier FROM gateway_pepper_check WHERE singleton").Scan(&stored); e != nil {
+		return e
+	}
+	if !hmac.Equal(stored, expected) {
+		return problem(500, "API_KEY_PEPPER_MISMATCH", "API key configuration mismatch.")
+	}
+	return nil
 }
