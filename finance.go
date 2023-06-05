@@ -43,7 +43,7 @@ func (s *Store) financialCommand(ctx context.Context, cmd, customer, actor, reas
 	if !uuidRE.MatchString(customer) || actor == "" || amount == 0 {
 		return errors.New("customer, actor and nonzero amount required")
 	}
-	tx, e := s.pool.Begin(ctx)
+	tx, e := s.beginOperation(ctx)
 	if e != nil {
 		return e
 	}
@@ -56,9 +56,11 @@ func (s *Store) financialCommand(ctx context.Context, cmd, customer, actor, reas
 		if e = tx.QueryRow(ctx, `SELECT id::text FROM customers WHERE id=$1 FOR UPDATE`, customer).Scan(&ref); e != nil {
 			return e
 		}
-		if _, e = tx.Exec(ctx, `UPDATE customer_message_prices SET effective_until=clock_timestamp() WHERE customer_id=$1 AND effective_until IS NULL`, customer); e != nil {
+		var previous *int64
+		if e = tx.QueryRow(ctx, `UPDATE customer_message_prices SET effective_until=clock_timestamp() WHERE customer_id=$1 AND effective_until IS NULL RETURNING unit_price_toman`, customer).Scan(&previous); e != nil && !errors.Is(e, pgx.ErrNoRows) {
 			return e
 		}
+		s.recordChange("unit_price_toman", previous, amount)
 		e = tx.QueryRow(ctx, `INSERT INTO customer_message_prices(customer_id,unit_price_toman,actor,effective_from) VALUES($1,$2,$3,clock_timestamp()) RETURNING id::text`, customer, amount, actor).Scan(&ref)
 	} else {
 		if !bounded(reason, 1, 512) || !bounded(key, 1, 128) {
@@ -81,13 +83,18 @@ func (s *Store) financialCommand(ctx context.Context, cmd, customer, actor, reas
 			if !same {
 				return problem(409, "IDEMPOTENCY_CONFLICT", "Different operation")
 			}
-			fmt.Println(ref)
+			if s.result != nil {
+				s.result.ID = ref
+				s.result.Replayed = true
+			}
 			return nil
 		}
 		if !errors.Is(e, pgx.ErrNoRows) {
 			return e
 		}
-		e = tx.QueryRow(ctx, `INSERT INTO wallet_ledger(customer_id,operation_key,operation,amount_toman,description,actor,original_entry_id) VALUES($1,$2,$3,$4,$5,$6,nullif($7,'')::uuid) RETURNING id::text`, customer, key, operation, amount, reason, actor, original).Scan(&ref)
+		var before, after int64
+		e = tx.QueryRow(ctx, `INSERT INTO wallet_ledger(customer_id,operation_key,operation,amount_toman,description,actor,original_entry_id) VALUES($1,$2,$3,$4,$5,$6,nullif($7,'')::uuid) RETURNING id::text,balance_before_toman,balance_after_toman`, customer, key, operation, amount, reason, actor, original).Scan(&ref, &before, &after)
+		s.recordChange("balance_toman", before, after)
 	}
 	if e != nil {
 		return dbError(e)
@@ -96,7 +103,9 @@ func (s *Store) financialCommand(ctx context.Context, cmd, customer, actor, reas
 		return e
 	}
 	if e = tx.Commit(ctx); e == nil {
-		fmt.Println(ref)
+		if s.result != nil {
+			s.result.ID = ref
+		}
 	}
 	return e
 }
