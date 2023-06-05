@@ -413,6 +413,7 @@ func (w *Workers) start(ctx context.Context, session *gatewaySession) {
 	}
 }
 func (w *Workers) queueMaintenance(ctx context.Context) {
+	var nextHeartbeat time.Time
 	for ctx.Err() == nil {
 		c, cancel := shortCtx(ctx)
 		e := w.store.recoverSubmissions(c)
@@ -422,6 +423,18 @@ func (w *Workers) queueMaintenance(ctx context.Context) {
 		cancel()
 		if e != nil {
 			slog.Warn("queue maintenance failed")
+		}
+		if e == nil && time.Now().After(nextHeartbeat) {
+			c, cancel := shortCtx(ctx)
+			_, err := w.store.pool.Exec(c, `INSERT INTO gateway_activity(singleton,sending_enabled,inbound_enabled,admission_open)
+ VALUES(true,$1,$2,$3) ON CONFLICT(singleton) DO UPDATE SET observed_at=now(),
+ sending_enabled=excluded.sending_enabled,inbound_enabled=excluded.inbound_enabled,admission_open=excluded.admission_open`,
+				w.cfg.SendEnabled, w.cfg.InboundEnabled, w.admission.Load())
+			cancel()
+			if err != nil {
+				slog.Warn("gateway heartbeat failed")
+			}
+			nextHeartbeat = time.Now().Add(15 * time.Second)
 		}
 		if !sleep(ctx, 2*time.Second) {
 			return
@@ -433,7 +446,8 @@ func (w *Workers) maintenance(ctx context.Context) {
 	for ctx.Err() == nil {
 		c, cancel := shortCtx(ctx)
 		var count int
-		e := w.store.pool.QueryRow(c, `SELECT count(*) FROM (SELECT 1 FROM message_jobs LIMIT $1) q`, w.cfg.MaxPending+1).Scan(&count)
+		var paused bool
+		e := w.store.pool.QueryRow(c, `SELECT admission,(SELECT count(*) FROM (SELECT 1 FROM message_jobs LIMIT $1) q) FROM operational_pauses`, w.cfg.MaxPending+1).Scan(&paused, &count)
 		cancel()
 		var bytes int64
 		if e == nil && w.cfg.MaxDatabaseBytes > 0 {
@@ -441,7 +455,7 @@ func (w *Workers) maintenance(ctx context.Context) {
 			e = w.store.pool.QueryRow(c, `SELECT pg_database_size(current_database())`).Scan(&bytes)
 			cancel()
 		}
-		w.admission.Store(e == nil && count < w.cfg.MaxPending && !w.cfg.AdmissionClosed && (w.cfg.MaxDatabaseBytes == 0 || bytes < w.cfg.MaxDatabaseBytes))
+		w.admission.Store(e == nil && !paused && count < w.cfg.MaxPending && !w.cfg.AdmissionClosed && (w.cfg.MaxDatabaseBytes == 0 || bytes < w.cfg.MaxDatabaseBytes))
 		if e != nil {
 			slog.Warn("admission check failed")
 		}
@@ -750,7 +764,14 @@ func (w *Workers) freshStatus(ctx context.Context, targets []statusTarget) error
 func (w *Workers) inboundLoop(ctx context.Context) {
 	for ctx.Err() == nil {
 		delay := w.cfg.InboundPoll
-		if e := w.syncInbound(ctx); e != nil {
+		var paused bool
+		c, cancel := shortCtx(ctx)
+		e := w.store.pool.QueryRow(c, "SELECT inbound FROM operational_pauses").Scan(&paused)
+		cancel()
+		if e == nil && !paused {
+			e = w.syncInbound(ctx)
+		}
+		if e != nil {
 			if retry := retryAfter(e); retry > delay {
 				delay = retry
 			}
