@@ -166,7 +166,12 @@ func (a *API) routes() {
 		http.Redirect(w, r, "/docs/", http.StatusTemporaryRedirect)
 	})
 	sub, _ := fs.Sub(webFS, "swagger")
-	a.mux.Handle("GET /docs/", http.StripPrefix("/docs/", http.FileServer(http.FS(sub))))
+	docs := http.StripPrefix("/docs/", http.FileServer(http.FS(sub)))
+	a.mux.HandleFunc("GET /docs/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		docs.ServeHTTP(w, r)
+	})
 	a.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		respondError(w, r, problem(404, "NOT_FOUND", "Endpoint not found."))
 	})
