@@ -1,0 +1,31 @@
+services:
+  console:
+    image: jazebeh-gateway-mvp:local
+    command: [admin-serve]
+    env_file: .env.admin
+    environment:
+      APP_PORT: "8090"
+      DB_POOL_MIN: "0"
+      DB_POOL_MAX: "5"
+    depends_on:
+      db: {condition: service_healthy}
+    networks: [backend, console_proxy]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    init: true
+    mem_limit: 512m
+    restart: unless-stopped
+    stop_grace_period: 30s
+    healthcheck:
+      test: [CMD, /app/jazebeh, healthcheck]
+      interval: 20s
+      timeout: 4s
+      retries: 3
+    logging:
+      driver: json-file
+      options: {max-size: '10m', max-file: '4'}
+networks:
+  console_proxy:
+    name: jazebeh_console_proxy
