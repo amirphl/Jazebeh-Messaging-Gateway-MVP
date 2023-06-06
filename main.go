@@ -53,6 +53,9 @@ func run(args []string) error {
 		}
 		return nil
 	}
+	if len(args) > 0 && args[0] == "admin-account" {
+		return provision(args[1:])
+	}
 	cfg, e := loadConfig()
 	if e != nil {
 		fmt.Fprintln(os.Stderr, e)
@@ -82,6 +85,9 @@ func run(args []string) error {
 			return nil
 		}
 	}
+	if cmd == "admin-serve" {
+		return serveConsole(ctx, s)
+	}
 	if cmd == "admin" {
 		timeout := 30 * time.Second
 		if len(args) > 1 && args[1] == "wallet-reconcile" {
@@ -99,6 +105,8 @@ func run(args []string) error {
 	provider := newCandoo(cfg)
 	defer provider.client.CloseIdleConnections()
 	workers := newWorkers(s, provider, cfg)
+	// The first maintenance pass must observe any persisted admission pause.
+	workers.admission.Store(false)
 	api, e := newAPI(ctx, s, workers, cfg)
 	if e != nil {
 		return e
