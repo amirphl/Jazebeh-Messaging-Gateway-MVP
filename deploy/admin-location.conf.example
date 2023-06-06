@@ -1,0 +1,37 @@
+# Add the following directive once in the http block, outside the server:
+# limit_req_zone $binary_remote_addr zone=jazebeh_console:10m rate=10r/s;
+#
+# Replace PREFIX with ADMIN_PREFIX in both locations. Include this file only
+# in the api.jazebeh.ir HTTPS server on the trusted Docker proxy network.
+# If another proxy terminates client connections, configure trusted real IPs
+# on the server first so $remote_addr identifies the client.
+location = /PREFIX {
+    access_log off;
+    return 404;
+}
+
+location ^~ /PREFIX/ {
+    access_log off;
+    error_log /dev/null;
+    if ($host != api.jazebeh.ir) { return 404; }
+    if ($scheme != https) { return 404; }
+
+    limit_req zone=jazebeh_console burst=30 nodelay;
+    limit_req_status 429;
+    client_max_body_size 16k;
+    proxy_cache off;
+    proxy_next_upstream off;
+    proxy_connect_timeout 3s;
+    proxy_read_timeout 30s;
+    proxy_set_header Host api.jazebeh.ir;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Host api.jazebeh.ir;
+    proxy_set_header Forwarded "";
+
+    # Resolve replacement containers at runtime and keep the original URI.
+    resolver 127.0.0.11 valid=10s ipv6=off;
+    set $jazebeh_console_backend console:8090;
+    proxy_pass http://$jazebeh_console_backend;
+}
