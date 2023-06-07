@@ -78,8 +78,21 @@ done
 docker info >/dev/null 2>&1 || fail "Docker is not available to the current user"
 docker compose version >/dev/null 2>&1 || fail "Docker Compose v2 is required"
 
+# Only coordinate an already-running console. A secrets file alone never enables it.
+running_console() {
+  docker ps -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" \
+    --filter "label=com.docker.compose.service=console"
+}
+console_id=$(running_console)
+if [[ -n $console_id ]]; then
+  [[ $console_id != *$'\n'* ]] || fail "Multiple administration replicas are unsupported"
+  [[ -f .env.admin && -f deploy/admin.yaml && -f deploy/admin-migrations/002_access.sql ]] || fail "Active console requires its environment, overlay and migration"
+  mode=$(stat -c '%a' .env.admin)
+  (( (8#$mode & 8#077) == 0 )) || fail ".env.admin must be private"
+fi
+
 STEP="Validate environment without printing secrets"
-ENV_SUMMARY=$(python3 - <<'PY'
+ENV_SUMMARY=$(python3 - "$console_id" <<'PY'
 import datetime
 import ipaddress
 import pathlib
@@ -195,6 +208,18 @@ try:
         raise ValueError('DATABASE_URL password does not match APP_DB_PASSWORD')
     if database_url.path.lstrip('/') != db['POSTGRES_DB']:
         raise ValueError('DATABASE_URL database does not match POSTGRES_DB')
+    if sys.argv[1]:
+        admin = load('.env.admin')
+        require(admin, 'ADMIN_SMS_KEY', 'ADMIN_PROXY_IP', 'ADMIN_PREFIX', 'ADMIN_TOTP_KEY',
+                'ADMIN_AUTH_KEY', 'ADMIN_SMS_SENDER', 'DATABASE_URL', 'CURSOR_SECRET')
+        for key in ['PROVIDER_MASTER_KEY','API_KEY_PEPPER']:
+            if admin.get(key,'').lower() != app[key].lower():
+                raise ValueError(f'Console {key} mismatch')
+        if admin['ADMIN_SMS_KEY'] == app.get('CANDOO_API_KEY'):
+            raise ValueError('Dedicated admin SMS credentials required')
+        panel_db = urllib.parse.urlparse(admin['DATABASE_URL'])
+        if (panel_db.hostname, panel_db.port, panel_db.path, panel_db.username) != ('db',5432,database_url.path,'jazebeh_console'):
+            raise ValueError('Console must use the restricted role on the gateway database')
     print('true' if send else 'false', 'true' if status else 'false', 'true' if inbound else 'false', app['APP_PORT'], 'true' if app.get('CANDOO_API_KEY') else 'false')
 except (ValueError, KeyError, zoneinfo.ZoneInfoNotFoundError) as error:
     sys.exit(f'Environment validation failed: {error}')
@@ -203,6 +228,7 @@ PY
 read -r SEND_ENABLED STATUS_ENABLED INBOUND_ENABLED APP_PORT HAS_ENV_KEY <<<"$ENV_SUMMARY"
 
 COMPOSE=(docker compose --project-name "$COMPOSE_PROJECT_NAME" -f compose.yaml -f deploy/production.yaml)
+if [[ -n $console_id ]]; then COMPOSE+=(-f deploy/admin.yaml); fi
 "${COMPOSE[@]}" config --quiet
 
 STEP="Check memory, disk, and loopback port"
@@ -258,6 +284,15 @@ if [[ -n $own_app ]] && [[ $(docker inspect -f '{{.State.Running}}' "$own_app" 2
   own_app_running=true
 fi
 
+current_console=$(running_console)
+[[ $current_console == "$console_id" ]] || fail "Console changed during preflight. Run the deployment again."
+if [[ -n $console_id ]]; then
+  printf 'Previous console image: %s\n' "$(docker inspect -f '{{.Image}}' "$console_id")"
+fi
+if [[ $own_app_running == true ]]; then
+  printf 'Previous gateway image: %s\n' "$(docker inspect -f '{{.Image}}' "$own_app")"
+fi
+
 STEP="Select build-only proxy settings"
 BUILD_HTTP_PROXY=${HTTP_PROXY:-${http_proxy:-}}
 BUILD_HTTPS_PROXY=${HTTPS_PROXY:-${https_proxy:-}}
@@ -271,7 +306,8 @@ BUILD_HTTP_PROXY=${BUILD_HTTP_PROXY:-$BUILD_HTTPS_PROXY}
 BUILD_HTTPS_PROXY=${BUILD_HTTPS_PROXY:-$BUILD_HTTP_PROXY}
 
 STEP="Build the application image without changing running services"
-env HTTP_PROXY="$BUILD_HTTP_PROXY" HTTPS_PROXY="$BUILD_HTTPS_PROXY" "${COMPOSE[@]}" build app
+env HTTP_PROXY="$BUILD_HTTP_PROXY" HTTPS_PROXY="$BUILD_HTTPS_PROXY" docker build --network host \
+  --build-arg HTTP_PROXY --build-arg HTTPS_PROXY -t jazebeh-gateway-mvp:local .
 
 STEP="Start or verify only this project's database"
 "${COMPOSE[@]}" up -d --no-build --no-recreate db
@@ -286,6 +322,15 @@ for attempt in $(seq 1 60); do
 done
 [[ $healthy == true ]] || fail "Project database did not become healthy"
 
+STEP="Quiesce the console before stopping the gateway"
+current_console=$(running_console)
+[[ $current_console == "$console_id" ]] || fail "Console state changed during build"
+if [[ -n $console_id ]]; then
+  "${COMPOSE[@]}" stop console
+  current_console=$(running_console)
+  [[ -z $current_console ]] || fail "Console still running"
+  printf 'Console stopped. On failure keep it offline until gateway and schema compatibility are verified.\n'
+fi
 STEP="Stop this project's application before backup and migration"
 if [[ $own_app_running == true ]]; then
   "${COMPOSE[@]}" stop app
@@ -330,6 +375,19 @@ for attempt in $(seq 1 60); do
 done
 [[ $healthy == true ]] || fail "Application did not become healthy; inspect project logs and retain the backup"
 
+if [[ -n $console_id ]]; then
+  # The gateway is healthy first, so an administration upgrade cannot hold it offline.
+  STEP="Apply versioned console migrations"
+  for migration in deploy/admin-migrations/*.sql; do
+    "${COMPOSE[@]}" exec -T db sh -c \
+      'PGPASSWORD="$POSTGRES_PASSWORD" psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < "$migration"
+  done
+  STEP="Recreate and verify the previously running console"
+  if ! "${COMPOSE[@]}" up -d --wait --wait-timeout 90 --force-recreate --no-deps --no-build console; then
+    "${COMPOSE[@]}" stop console
+    fail "Console failed health checks and was stopped. Gateway is up. Keep the console offline until recovery."
+  fi
+fi
 STEP="Report deployment result"
 "${COMPOSE[@]}" ps
 printf '\nDEPLOYMENT PASS: project=%s upstream=http://127.0.0.1:%s send=%s inbound=%s\n' \
