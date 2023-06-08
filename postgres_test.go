@@ -241,7 +241,10 @@ func TestPostgresGateway(t *testing.T) {
 	provider := &testStatusProvider{}
 	worker := newWorkers(s, provider, c)
 	worker.status.readyAt = time.Now().Add(-time.Second)
-	worker.healthy.Store(true)
+	// This HTTP fixture has no running scheduler. Readiness is exercised
+	// separately against a live advisory-lock session below.
+	worker.admission.Store(true)
+	worker.lastCheck.Store(time.Now().UnixNano())
 	api, e := newAPI(ctx, s, worker, c)
 	if e != nil {
 		t.Fatal(e)
@@ -338,6 +341,11 @@ func TestPostgresGateway(t *testing.T) {
 		t.Fatal("finance compatibility", e)
 	}
 	if _, e = s.pool.Exec(ctx, `UPDATE messages SET submitted_at=now(),status='provider_accepted',verification_state='provisional' WHERE id=$1`, first.Message.ID); e != nil {
+		t.Fatal(e)
+	}
+	// This lookup fixture simulates a submitted message outside the worker.
+	// It must no longer contribute to the unsent backlog.
+	if _, e = s.pool.Exec(ctx, "DELETE FROM message_jobs WHERE message_id=$1", first.Message.ID); e != nil {
 		t.Fatal(e)
 	}
 	var firstCorrelation int64
@@ -537,10 +545,29 @@ func TestPostgresGateway(t *testing.T) {
 	if _, e = s.pool.Exec(ctx, `UPDATE messages SET created_at=now()-interval '2 seconds' WHERE customer_id=$1 AND client_message_id='order-expired'`, a); e != nil {
 		t.Fatal(e)
 	}
-	unexpiredJobs, e := s.claim(ctx, true, 10)
-	if e != nil || len(unexpiredJobs) != 3 {
-		t.Fatalf("expired message was claimable: %d %v", len(unexpiredJobs), e)
+	// The first lease must not reserve another credential's work, even
+	// while the first worker is still waiting for its provider.
+	claimTwoVersions := func(submit bool) []Job {
+		t.Helper()
+		var all []Job
+		for i := 0; i < 2; i++ {
+			group, err := s.claim(ctx, submit, 10)
+			if err != nil || len(group) == 0 || group[0].Version == "" {
+				t.Fatalf("missing independent provider batch: %d %v", len(group), err)
+			}
+			for _, job := range group {
+				if job.Version != group[0].Version || len(all) > 0 && job.Version == all[0].Version {
+					t.Fatal("mixed or repeated provider lease")
+				}
+			}
+			all = append(all, group...)
+		}
+		if len(all) != 3 {
+			t.Fatalf("expected three eligible jobs across two credentials, got %d", len(all))
+		}
+		return all
 	}
+	unexpiredJobs := claimTwoVersions(true)
 	for _, j := range unexpiredJobs {
 		if e = s.release(ctx, j, 0, ""); e != nil {
 			t.Fatal(e)
@@ -588,10 +615,7 @@ func TestPostgresGateway(t *testing.T) {
 		t.Fatal("inbound cross-tenant leak")
 	}
 	// Persisted claim and submission attempt; simulate provider accepted but response lost, then recovery.
-	jobs, e := s.claim(ctx, true, 3)
-	if e != nil || len(jobs) != 3 {
-		t.Fatal("claim", len(jobs), e)
-	}
+	jobs := claimTwoVersions(true)
 	original, e := acquireGatewaySession(ctx, s)
 	if e != nil {
 		t.Fatal(e)
@@ -601,6 +625,47 @@ func TestPostgresGateway(t *testing.T) {
 		other.conn.Close(ctx)
 		t.Fatal("second gateway acquired a live session's lock")
 	}
+	leaderCfg := c
+	leaderCfg.SendEnabled, leaderCfg.MaxPending = true, 4
+	leader := newWorkers(s, provider, leaderCfg)
+	replica := newWorkers(s, provider, leaderCfg)
+	checkReadiness := func(ready, open bool) {
+		t.Helper()
+		if err := replica.refreshAdmission(ctx); err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		(&API{store: s, workers: replica, cfg: leaderCfg}).health(w, httptest.NewRequest("GET", "/health", nil))
+		if (w.Code == 200) != ready || replica.admissionOpen() != open {
+			t.Fatalf("health=%d admission=%v, expected ready=%v open=%v", w.Code, replica.admissionOpen(), ready, open)
+		}
+	}
+	publish := func(session *gatewaySession) {
+		t.Helper()
+		if err := leader.publishActivity(ctx, session.conn.PgConn().PID()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkReadiness(false, false)
+	publish(original)
+	checkReadiness(true, true)
+	replica.cfg.MaxPending = 3
+	checkReadiness(true, false)
+	replica.cfg.MaxPending = 4
+	if _, err := s.pool.Exec(ctx, "UPDATE gateway_activity SET submit_waiting_since=now()-interval '10 minutes'"); err != nil {
+		t.Fatal(err)
+	}
+	publish(original)
+	checkReadiness(false, false)
+	leader.submitProgress.Store(true)
+	publish(original)
+	checkReadiness(true, true)
+	if _, err := s.pool.Exec(ctx, "UPDATE gateway_activity SET observed_at=now()-interval '1 minute'"); err != nil {
+		t.Fatal(err)
+	}
+	checkReadiness(false, false)
+	publish(original)
+	checkReadiness(true, true)
 	var terminated bool
 	if e = s.pool.QueryRow(ctx, `SELECT pg_terminate_backend($1, 5000)`, original.conn.PgConn().PID()).Scan(&terminated); e != nil || !terminated {
 		t.Fatalf("terminate test lock session: %v", e)
@@ -610,6 +675,9 @@ func TestPostgresGateway(t *testing.T) {
 		t.Fatal("replacement gateway", e)
 	}
 	defer session.conn.Close(context.Background())
+	checkReadiness(false, false) // old PID is invalid even with a fresh heartbeat
+	publish(session)
+	checkReadiness(true, true)
 	if stale, err := original.markSubmitting(ctx, jobs, c.HTTPTimeout+5*time.Second); err == nil || len(stale) != 0 {
 		t.Fatal("lost lock session authorized a submission")
 	}
@@ -640,6 +708,9 @@ func TestPostgresGateway(t *testing.T) {
 	if e = s.recoverSubmissions(ctx); e != nil {
 		t.Fatal(e)
 	}
+	if changed, err := s.commitSubmissions(ctx, jobs, attempts, SubmitResult{}); err != nil || changed {
+		t.Fatal("stale submission reported progress", err)
+	}
 	j2, e := s.claim(ctx, true, 10)
 	if e != nil || len(j2) != 0 {
 		t.Fatal("ambiguous submission requeued for send", len(j2), e)
@@ -647,10 +718,26 @@ func TestPostgresGateway(t *testing.T) {
 	if _, e = s.pool.Exec(ctx, `UPDATE message_jobs SET due_at=now()`); e != nil {
 		t.Fatal(e)
 	}
-	statusJobs, e := s.claim(ctx, false, 10)
-	if e != nil || len(statusJobs) != 3 {
-		t.Fatal("reconciliation claims", len(statusJobs), e)
+	replica.cfg.MaxPending = 1
+	checkReadiness(true, false)
+	if _, err := s.pool.Exec(ctx, "UPDATE message_jobs SET due_at=now()+interval '18 hours'"); err != nil {
+		t.Fatal(err)
 	}
+	publish(session)
+	checkReadiness(true, true)
+	replica.cfg.MaxDatabaseBytes = 1
+	checkReadiness(true, false)
+	replica.cfg.MaxDatabaseBytes = 0
+	if _, err := s.pool.Exec(ctx, "UPDATE message_jobs SET due_at=now(); UPDATE gateway_activity SET status_waiting_since=now()-interval '10 minutes'"); err != nil {
+		t.Fatal(err)
+	}
+	leader.submitProgress.Store(true) // unrelated progress must not mask stalled status checks
+	publish(session)
+	checkReadiness(false, false)
+	leader.statusProgress.Store(true)
+	publish(session)
+	checkReadiness(true, false)
+	statusJobs := claimTwoVersions(false)
 	claimToken := statusJobs[0].Token
 	for i := 0; i < 2; i++ {
 		if e = s.statusRecheck(ctx, statusJobs[0].ID); e != nil {
@@ -663,6 +750,9 @@ func TestPostgresGateway(t *testing.T) {
 	}
 	if e = s.finishStatus(ctx, statusJobs[0], Observation{Correlation: statusJobs[0].Correlation, MessageID: 987654, Code: 1, Status: "DELIVERED", Valid: true}); e != nil {
 		t.Fatal(e)
+	}
+	if s.settleBatch(ctx, statusJobs[:1], nil) {
+		t.Fatal("stale status claim reported progress")
 	}
 	var firstDelivered, correctedDelivered time.Time
 	if e = s.pool.QueryRow(ctx, `SELECT delivered_at FROM messages WHERE id=$1`, statusJobs[0].ID).Scan(&firstDelivered); e != nil {
@@ -776,6 +866,9 @@ func TestPostgresGateway(t *testing.T) {
 	t.Run("prepaid", func(t *testing.T) {
 		id, kid, _ := createTenant("prepaid", perms)
 		testBilling(t, ctx, s, session, Auth{id, kid, perms}, a)
+	})
+	t.Run("restore retired provider versions", func(t *testing.T) {
+		testProviderReactivation(t, ctx, s, bKeyID, envKey)
 	})
 	if err := s.reconcile(ctx); err != nil {
 		t.Fatal(err)
