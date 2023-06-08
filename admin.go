@@ -173,7 +173,7 @@ func admin(ctx context.Context, s *Store, c Config, args []string) error {
 		return errors.New("invalid admin arguments")
 	}
 	in := operationInput{Customer: *customer, Name: *name, Sender: *sender, Number: *number, Label: *label, Key: *keyID, Scopes: *scopeList, Expires: *expiry, Previous: *previous, Message: *message, Amount: *amount, Reason: *reason, Idempotency: *idem, Original: *original}
-	if cmd == "provider-key-create" || cmd == "provider-key-rotate" {
+	if cmd == "provider-key-create" || cmd == "provider-key-rotate" || cmd == "provider-key-reactivate" {
 		b, e := io.ReadAll(io.LimitReader(os.Stdin, 4097))
 		if e != nil || len(b) > 4096 {
 			return errors.New("invalid secret")
