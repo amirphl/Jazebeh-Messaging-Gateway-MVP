@@ -179,11 +179,11 @@ func (a *API) routes() {
 func (a *API) health(w http.ResponseWriter, r *http.Request) {
 	c, cancel := context.WithTimeout(r.Context(), time.Second)
 	defer cancel()
-	if a.store.pool.Ping(c) != nil || !a.workers.healthy.Load() {
+	if !a.workers.ready(c) {
 		respondError(w, r, problem(503, "UNAVAILABLE", "Service is not ready."))
 		return
 	}
-	jsonResponse(w, 200, map[string]any{"status": "ok", "admission_open": a.workers.admission.Load(), "sending_enabled": a.cfg.SendEnabled})
+	jsonResponse(w, 200, map[string]any{"status": "ok", "admission_open": a.workers.admissionOpen(), "sending_enabled": a.cfg.SendEnabled})
 }
 func (a *API) readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	v, _, e := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -236,7 +236,7 @@ func (a *API) create(batch bool) http.HandlerFunc {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), a.cfg.AcceptTimeout)
 		defer cancel()
-		out, e := a.store.accept(ctx, identity(r), op, keys[0], requestID(r), items, a.workers.admission.Load())
+		out, e := a.store.accept(ctx, identity(r), op, keys[0], requestID(r), items, a.workers.admissionOpen())
 		if e != nil {
 			respondError(w, r, e)
 			return
