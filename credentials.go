@@ -81,6 +81,12 @@ func (s *Store) checkMaster(ctx context.Context, tx pgx.Tx, bootstrap bool) erro
 }
 
 func (s *Store) saveVersion(ctx context.Context, tx pgx.Tx, key, secret string) error {
+	return s.setVersion(ctx, tx, key, secret, false)
+}
+
+// The caller holds the credential row lock. Startup can import a new secret
+// but must never reverse a rotation because a replica still has an old env file.
+func (s *Store) setVersion(ctx context.Context, tx pgx.Tx, key, secret string, reactivate bool) error {
 	if e := s.checkMaster(ctx, tx, false); e != nil {
 		return e
 	}
@@ -103,10 +109,43 @@ func (s *Store) saveVersion(ctx context.Context, tx pgx.Tx, key, secret string) 
 			return nil
 		}
 	}
-	if _, e = tx.Exec(ctx, `UPDATE provider_versions SET retired_at=now() WHERE credential_id=$1 AND retired_at IS NULL`, key); e != nil {
+	var id, owner string
+	var sealed []byte
+	e = tx.QueryRow(ctx, `SELECT id::text,credential_id::text,encrypted_secret
+ FROM provider_versions WHERE fingerprint=$1`, fp).Scan(&id, &owner, &sealed)
+	if e != nil && !errors.Is(e, pgx.ErrNoRows) {
 		return e
 	}
-	id := uuid()
+	if e == nil {
+		if owner != key {
+			return problem(409, "PROVIDER_SECRET_IN_USE", "")
+		}
+		if !reactivate {
+			return problem(409, "PROVIDER_REACTIVATION_REQUIRED", "")
+		}
+		plain, err := vault.Open(nil, nil, sealed, []byte(key+id))
+		if err != nil || !hmac.Equal(plain, []byte(secret)) {
+			return problem(500, "PROVIDER_VAULT_UNREADABLE", "")
+		}
+	} else if reactivate {
+		return problem(409, "PROVIDER_VERSION_NOT_FOUND", "")
+	}
+	if _, e = tx.Exec(ctx, `UPDATE provider_versions SET retired_at=clock_timestamp() WHERE credential_id=$1 AND retired_at IS NULL`, key); e != nil {
+		return e
+	}
+	if reactivate {
+		tag, err := tx.Exec(ctx, `UPDATE provider_versions SET retired_at=NULL
+ WHERE credential_id=$1 AND id=$2 AND retired_at IS NOT NULL`, key, id)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return problem(409, "PROVIDER_VERSION_NOT_FOUND", "")
+		}
+		s.recordChange("version", previousID, id)
+		return nil
+	}
+	id = uuid()
 	s.recordChange("version", previousID, id)
 	_, e = tx.Exec(ctx, `INSERT INTO provider_versions(id,credential_id,encrypted_secret,fingerprint) VALUES($1,$2,$3,$4)`, id, key, vault.Seal(nil, nil, []byte(secret), []byte(key+id)), fp)
 	return e
@@ -177,7 +216,7 @@ func (s *Store) credentialOperation(ctx context.Context, op, key, label, custome
 	}
 	key = strings.ToLower(key)
 
-	if op == "provider-key-create" || op == "provider-key-rotate" {
+	if op == "provider-key-create" || op == "provider-key-rotate" || op == "provider-key-reactivate" {
 		secret = strings.TrimSpace(secret)
 		if len(secret) > 4096 || secret == "" || strings.ContainsAny(secret, "\r\n") {
 			return errors.New("invalid secret")
@@ -214,7 +253,7 @@ func (s *Store) credentialOperation(ctx context.Context, op, key, label, custome
 		e = tx.QueryRow(ctx, `SELECT k.id::text,k.is_global FROM provider_credentials k
  WHERE k.id=$1 AND EXISTS(SELECT FROM provider_versions v WHERE v.credential_id=k.id AND v.retired_at IS NULL)
  FOR UPDATE OF k`, key).Scan(&key, &envManaged)
-		if e == nil && envManaged && op == "provider-key-rotate" {
+		if e == nil && envManaged && (op == "provider-key-rotate" || op == "provider-key-reactivate" && (s.adminTx != nil || secret != s.cfg.ProviderKey)) {
 			return problem(409, "ENV_MANAGED_CREDENTIAL", "Rotate CANDOO_API_KEY through the environment.")
 		}
 	}
@@ -224,6 +263,8 @@ func (s *Store) credentialOperation(ctx context.Context, op, key, label, custome
 	switch op {
 	case "provider-key-create", "provider-key-rotate":
 		e = s.saveVersion(ctx, tx, key, secret)
+	case "provider-key-reactivate":
+		e = s.setVersion(ctx, tx, key, secret, true)
 	case "provider-key-enable", "provider-key-disable":
 		var old, newState bool
 		e = tx.QueryRow(ctx, `UPDATE provider_credentials SET enabled=$2 WHERE id=$1 RETURNING old.enabled,new.enabled`, key, op == "provider-key-enable").Scan(&old, &newState)
