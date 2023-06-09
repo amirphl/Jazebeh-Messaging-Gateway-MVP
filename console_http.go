@@ -8,7 +8,6 @@ import (
 	"embed"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"html/template"
 	"io"
@@ -33,7 +32,7 @@ type panel struct {
 	store           *Store
 	prefix          string
 	proxy           netip.Addr
-	key             []byte
+	key, totpCheck  []byte
 	vault           cipher.AEAD
 	idle, lifetime  time.Duration
 	send            func(context.Context, string, string) bool
@@ -41,62 +40,116 @@ type panel struct {
 	writes          bool
 }
 
-func serveConsole(ctx context.Context, s *Store) error {
-	p := &panel{store: s, hashes: make(chan struct{}, 2), reports: make(chan struct{}, 2), writes: os.Getenv("ADMIN_WRITES") == "true"}
-	cfg := s.cfg
+func (p *panel) configure(cfg Config, totpKey []byte) error {
 	path := os.Getenv("ADMIN_PREFIX")
 	sms := os.Getenv("ADMIN_SMS_KEY")
 	sender := os.Getenv("ADMIN_SMS_SENDER")
-	if !regexp.MustCompile(`^[a-f0-9]{32,64}$`).MatchString(path) || sms == "" || sms == cfg.ProviderKey || cfg.AllowHTTP || !sourceRE.MatchString(sender) || len(cfg.MasterKey) != 32 || cfg.PoolMax > 5 {
-		return errors.New("invalid panel configuration")
+	if !regexp.MustCompile(`^[a-f0-9]{32,64}$`).MatchString(path) || !sourceRE.MatchString(sender) ||
+		!regexp.MustCompile(`^[!-~]+$`).MatchString(sms) || cfg.ProviderKey != "" || cfg.AllowHTTP ||
+		cfg.SendEnabled || cfg.StatusEnabled || cfg.InboundEnabled || len(cfg.MasterKey) != 32 || cfg.PoolMax > 5 {
+		return problem(500, "INVALID_ADMIN_CONFIG", "")
 	}
 	p.prefix = "/" + path + "/"
-	var e error
-	if p.proxy, e = netip.ParseAddr(os.Getenv("ADMIN_PROXY_IP")); e != nil {
-		return e
+	var err error
+	p.proxy, err = netip.ParseAddr(os.Getenv("ADMIN_PROXY_IP"))
+	if err != nil || p.proxy.Zone() != "" || !p.proxy.IsGlobalUnicast() || p.proxy.Is4In6() {
+		return problem(500, "INVALID_ADMIN_PROXY_IP", "")
 	}
-	if p.key, e = consoleKey("ADMIN_AUTH_KEY"); e != nil {
-		return e
+	p.key, err = consoleKey("ADMIN_AUTH_KEY")
+	if err != nil {
+		return err
 	}
-	k, e := consoleKey("ADMIN_TOTP_KEY")
-	if e != nil {
-		return e
-	}
-	for _, b := range [][]byte{cfg.MasterKey, cfg.Pepper, cfg.CursorKey} {
-		if hmac.Equal(p.key, b) || hmac.Equal(k, b) {
-			return errors.New("reused key")
-		}
-	}
-	if hmac.Equal(p.key, k) {
-		return errors.New("reused key")
-	}
-	p.vault, e = (Config{MasterKey: k}).vault()
-	if e != nil {
-		return e
-	}
-	for name, d := range map[string]*time.Duration{"ADMIN_IDLE": &p.idle, "ADMIN_LIFETIME": &p.lifetime} {
-		*d = 15 * time.Minute
-		if name == "ADMIN_LIFETIME" {
-			*d = 8 * time.Hour
-		}
-		if v := os.Getenv(name); v != "" {
-			*d, e = time.ParseDuration(v)
-			if e != nil || *d < time.Minute || *d > 24*time.Hour {
-				return errors.New("invalid duration")
+	keys := [][]byte{cfg.MasterKey, cfg.Pepper, cfg.CursorKey, p.key, totpKey}
+	for i, k := range keys {
+		for _, other := range keys[:i] {
+			if hmac.Equal(k, other) {
+				return problem(500, "ADMIN_SECRET_REUSED", "")
 			}
 		}
 	}
-	if e = s.checkMaster(ctx, nil, false); e != nil {
-		return e
+	p.vault, err = (Config{MasterKey: totpKey}).vault()
+	if err != nil {
+		return err
 	}
-	if e = s.checkPepper(ctx, nil); e != nil {
-		return e
+	p.totpCheck = totpVerifier(totpKey)
+	p.idle, p.lifetime = 15*time.Minute, 8*time.Hour
+	for name, d := range map[string]*time.Duration{"ADMIN_IDLE": &p.idle, "ADMIN_LIFETIME": &p.lifetime} {
+		if v, set := os.LookupEnv(name); set {
+			*d, err = time.ParseDuration(v)
+			if err != nil || *d < time.Minute || *d > 24*time.Hour {
+				return problem(500, "INVALID_ADMIN_DURATION", "")
+			}
+		}
 	}
-	var safe bool
-	e = s.pool.QueryRow(ctx, `SELECT (SELECT max(version) FROM administration.schema_migrations)=2 AND current_user='jazebeh_console' AND NOT has_table_privilege('administration.accounts','UPDATE') AND NOT has_table_privilege('administration.events','DELETE')`).Scan(&safe)
-	if e != nil || !safe {
-		return errors.New("unsafe panel role")
+	if p.idle > p.lifetime {
+		return problem(500, "INVALID_ADMIN_DURATION", "")
 	}
+	writes, set := os.LookupEnv("ADMIN_WRITES")
+	if set && writes != "true" && writes != "false" {
+		return problem(500, "INVALID_ADMIN_WRITES", "")
+	}
+	p.writes = writes == "true"
+	return nil
+}
+
+func (p *panel) validateStartup(ctx context.Context, preflight bool) error {
+	k, err := consoleKey("ADMIN_TOTP_KEY")
+	if err != nil {
+		return err
+	}
+	s := p.store
+	if err := p.configure(s.cfg, k); err != nil {
+		return err
+	}
+	var safe, pepperTable, versions bool
+	err = s.pool.QueryRow(ctx, `SELECT current_user='jazebeh_console'
+ AND NOT has_table_privilege('administration.accounts','UPDATE')
+ AND NOT has_table_privilege('administration.events','DELETE'),
+ to_regclass('public.gateway_pepper_check') IS NOT NULL,
+ to_regclass('administration.schema_migrations') IS NOT NULL`).Scan(&safe, &pepperTable, &versions)
+	if err != nil || !safe {
+		return problem(500, "UNSAFE_ADMIN_ROLE", "")
+	}
+	if versions {
+		var version int
+		err = s.pool.QueryRow(ctx, "SELECT max(version) FROM administration.schema_migrations").Scan(&version)
+		if err != nil || version != 3 && !(preflight && version == 2) {
+			return problem(500, "ADMIN_MIGRATION_REQUIRED", "")
+		}
+	} else if !preflight {
+		return problem(500, "ADMIN_MIGRATION_REQUIRED", "")
+	}
+	if err := s.checkMaster(ctx, nil, false); err != nil {
+		return err
+	}
+	if pepperTable || !preflight {
+		if err := s.checkPepper(ctx, nil); err != nil {
+			return err
+		}
+	}
+	opts := pgx.TxOptions{}
+	if preflight {
+		opts.AccessMode = pgx.ReadOnly
+	}
+	tx, err := s.pool.BeginTx(ctx, opts)
+	if err != nil {
+		return err
+	}
+	defer rollback(tx)
+	if err := checkTOTPKey(ctx, tx, k, preflight, false); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func serveConsole(ctx context.Context, s *Store) error {
+	p := &panel{store: s, hashes: make(chan struct{}, 2), reports: make(chan struct{}, 2)}
+	if err := p.validateStartup(ctx, false); err != nil {
+		return err
+	}
+	cfg := s.cfg
+	sms := os.Getenv("ADMIN_SMS_KEY")
+	sender := os.Getenv("ADMIN_SMS_SENDER")
 	cfg.ProviderKey = sms
 	client := newCandoo(cfg)
 	defer client.client.CloseIdleConnections()
@@ -165,7 +218,7 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err == nil && addr.Addr().IsLoopback() && r.URL.Path == "/health" {
 		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
 		defer cancel()
-		if p.store.pool.Ping(ctx) != nil {
+		if matchTOTPVerifier(ctx, p.store.pool, p.totpCheck) != nil {
 			w.WriteHeader(503)
 		} else {
 			w.WriteHeader(200)
