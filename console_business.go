@@ -32,7 +32,7 @@ var panelViews = map[string]panelView{
 	"messages/review":      {"messages.read", `SELECT id,customer_id,provider_customer_id::text,status,verification_state,created_at,submitted_at FROM messages WHERE status IN ('submission_unknown','manual_review') OR verification_state='manual_review'`, "created_at"},
 	"messages/history":     {"messages.read", "SELECT id,message_id,observed_at,provider_code,normalized_state,verification_state FROM status_history", "observed_at"},
 	"inbound":              {"inbound.read", "SELECT id,sender_id,customer_id,sender,received_at FROM administration.inbound_metadata", "received_at"},
-	"operations":           {"operations.read", `SELECT 'gateway' AS id,coalesce(observed_at>now()-interval '1 minute',false) AS worker_recent,sending_enabled,inbound_enabled,admission_open,admission AS admission_paused,inbound AS inbound_paused,(SELECT count(*) FROM message_jobs) AS jobs,(SELECT count(*) FROM provider_cooldowns WHERE blocked_until>now()) AS cooldowns,(SELECT max(window_start) FROM inbound_sync_state) AS inbound_checkpoint,(SELECT count(*) FROM customers) AS customers,(SELECT count(*) FROM messages WHERE verification_state='manual_review') AS reviews FROM operational_pauses LEFT JOIN gateway_activity USING(singleton)`, "id"},
+	"operations":           {"operations.read", `SELECT 'gateway' AS id,coalesce(observed_at>now()-interval '30 seconds',false) AS worker_recent,coalesce((` + processingReady + `),false) AS processing_ready,submit_waiting_since,status_waiting_since,sending_enabled,status_enabled,inbound_enabled,admission_open,admission AS admission_paused,inbound AS inbound_paused,(SELECT count(*) FROM message_jobs) AS jobs,(SELECT count(*) FROM provider_cooldowns WHERE blocked_until>now()) AS cooldowns,(SELECT max(window_start) FROM inbound_sync_state) AS inbound_checkpoint,(SELECT count(*) FROM customers) AS customers,(SELECT count(*) FROM messages WHERE verification_state='manual_review') AS reviews FROM operational_pauses LEFT JOIN gateway_activity USING(singleton)`, "id"},
 	"operations/jobs":      {"operations.read", "SELECT message_id AS id,kind,due_at,lease_until,attempts,last_error_code FROM message_jobs", "due_at"},
 	"operations/cooldowns": {"operations.read", "SELECT version_id::text||'/'||operation AS id,operation,blocked_until FROM provider_cooldowns WHERE blocked_until>now()", "blocked_until"},
 	"audit":                {"audit.read", "SELECT id,at,actor,action,target,request_id,ip,method,agent,outcome,details FROM administration.events", "at"},
@@ -43,7 +43,7 @@ var panelActions = map[string]string{
 	"customer-create": "customers.create", "customer-rename": "customers.update", "customer-enable": "customers.manage", "customer-disable": "customers.manage",
 	"key-issue": "keys.issue", "key-revoke": "keys.revoke",
 	"sender-create": "senders.create", "sender-enable": "senders.manage", "sender-disable": "senders.manage", "sender-assign": "senders.assign", "sender-unassign": "senders.assign", "sender-reassign": "senders.reassign",
-	"provider-key-create": "providers.create", "provider-key-rotate": "providers.rotate", "provider-key-enable": "providers.manage", "provider-key-disable": "providers.manage", "provider-key-assign": "providers.assign", "provider-key-unassign": "providers.assign", "provider-key-reassign": "providers.reassign",
+	"provider-key-create": "providers.create", "provider-key-rotate": "providers.rotate", "provider-key-reactivate": "providers.rotate", "provider-key-enable": "providers.manage", "provider-key-disable": "providers.manage", "provider-key-assign": "providers.assign", "provider-key-unassign": "providers.assign", "provider-key-reassign": "providers.reassign",
 	"customer-price-set": "pricing.update", "wallet-adjust": "wallets.adjust", "wallet-topup": "wallets.topup", "status-recheck": "messages.recheck",
 	"pause-admission": "configuration.update", "resume-admission": "configuration.update", "pause-inbound": "configuration.update", "resume-inbound": "configuration.update",
 	"message-content": "messages.content", "inbound-content": "inbound.content",
@@ -143,7 +143,7 @@ func (a *panelRequest) business() (any, int) {
 	}
 	if in.Secret != "" {
 		secret := strings.TrimSpace(in.Secret)
-		if (op != "provider-key-create" && op != "provider-key-rotate") || secret == "" || strings.Contains(in.Reason, secret) || strings.Contains(in.Label, secret) {
+		if (op != "provider-key-create" && op != "provider-key-rotate" && op != "provider-key-reactivate") || secret == "" || strings.Contains(in.Reason, secret) || strings.Contains(in.Label, secret) {
 			return nil, 400
 		}
 	}
