@@ -375,6 +375,7 @@ func testPrepaidUpgrade(t *testing.T, ctx context.Context, store *Store) {
 	if e != nil || !ok {
 		t.Fatalf("legacy settlement %v", e)
 	}
+	t.Run("independent provider workers", func(t *testing.T) { testIndependentWorkers(t, ctx, s) })
 }
 
 func TestPersistedDeadlineOverridesRuntimeRetention(t *testing.T) {
