@@ -85,6 +85,11 @@ func run(args []string) error {
 			return nil
 		}
 	}
+	if cmd == "admin-check" {
+		c, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		return (&panel{store: s}).validateStartup(c, true)
+	}
 	if cmd == "admin-serve" {
 		return serveConsole(ctx, s)
 	}
@@ -105,13 +110,10 @@ func run(args []string) error {
 	provider := newCandoo(cfg)
 	defer provider.client.CloseIdleConnections()
 	workers := newWorkers(s, provider, cfg)
-	// The first maintenance pass must observe any persisted admission pause.
-	workers.admission.Store(false)
 	api, e := newAPI(ctx, s, workers, cfg)
 	if e != nil {
 		return e
 	}
-	workers.healthy.Store(true)
 	workers.launch(ctx, workers.maintenance)
 	workers.launch(ctx, func(ctx context.Context) {
 		for ctx.Err() == nil {
