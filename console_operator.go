@@ -66,9 +66,19 @@ func provision(args []string) error {
 		rand.Read(salt)
 		hash = console.Password(p, salt)
 	}
+	var id, phone string
+	if op == "create" || op == "phone" {
+		phone = strings.TrimPrefix(read(), "+")
+		if !phoneRE.MatchString(phone) {
+			return errors.New("invalid phone")
+		}
+	}
 	if op == "create" || op == "totp" {
 		key, err := consoleKey("ADMIN_TOTP_KEY")
 		if err != nil {
+			return err
+		}
+		if err := checkTOTPKey(ctx, tx, key, false, op == "create"); err != nil {
 			return err
 		}
 		vault, err := (Config{MasterKey: key}).vault()
@@ -79,17 +89,10 @@ func provision(args []string) error {
 		rand.Read(seed)
 		sealed = vault.Seal(nil, nil, seed, []byte(user))
 	}
-	var id, phone string
-	if op == "create" || op == "phone" {
-		phone = strings.TrimPrefix(read(), "+")
-		if !phoneRE.MatchString(phone) {
-			return errors.New("invalid phone")
-		}
-		if op == "create" {
-			e = tx.QueryRow(ctx, `INSERT INTO administration.accounts(username,phone,salt,password_hash,seed) VALUES($1,$2,$3,$4,$5) RETURNING id::text`, user, phone, salt, hash, sealed).Scan(&id)
-			if e == nil {
-				_, e = tx.Exec(ctx, "INSERT INTO administration.factors(account) VALUES($1)", id)
-			}
+	if op == "create" {
+		e = tx.QueryRow(ctx, `INSERT INTO administration.accounts(username,phone,salt,password_hash,seed) VALUES($1,$2,$3,$4,$5) RETURNING id::text`, user, phone, salt, hash, sealed).Scan(&id)
+		if e == nil {
+			_, e = tx.Exec(ctx, "INSERT INTO administration.factors(account) VALUES($1)", id)
 		}
 		if e != nil {
 			return e
