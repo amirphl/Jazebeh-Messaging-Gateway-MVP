@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -17,6 +18,40 @@ import (
 	"github.com/dchest/captcha"
 	"jazebeh/gateway/internal/console"
 )
+
+func panelEnv(t *testing.T) {
+	t.Helper()
+	for name, value := range map[string]string{
+		"ADMIN_PREFIX": strings.Repeat("a", 48), "ADMIN_PROXY_IP": "192.0.2.1",
+		"ADMIN_SMS_KEY": "test-key", "ADMIN_SMS_SENDER": "9812345",
+		"ADMIN_TOTP_KEY": strings.Repeat("04", 32), "ADMIN_AUTH_KEY": strings.Repeat("05", 32),
+		"ADMIN_IDLE": "1m3.5s", "ADMIN_LIFETIME": "8h", "ADMIN_WRITES": "false",
+	} {
+		t.Setenv(name, value)
+	}
+}
+
+func TestPanelConfiguration(t *testing.T) {
+	panelEnv(t)
+	cfg := Config{PoolMax: 5, MasterKey: bytes.Repeat([]byte{1}, 32), Pepper: bytes.Repeat([]byte{2}, 32), CursorKey: bytes.Repeat([]byte{3}, 32)}
+	var p panel
+	key := bytes.Repeat([]byte{4}, 32)
+	if err := p.configure(cfg, key); err != nil {
+		t.Fatal(err)
+	}
+	for name, invalid := range map[string]string{
+		"ADMIN_PREFIX": "invalid", "ADMIN_PROXY_IP": "0.0.0.0", "ADMIN_SMS_KEY": "a b",
+		"ADMIN_SMS_SENDER": "123", "ADMIN_AUTH_KEY": hex.EncodeToString(key),
+		"ADMIN_IDLE": "59s", "ADMIN_LIFETIME": "1m", "ADMIN_WRITES": "yes",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, invalid)
+			if err := p.configure(cfg, key); err == nil {
+				t.Fatal("invalid setting accepted")
+			}
+		})
+	}
+}
 
 func TestPanelBoundary(t *testing.T) {
 	p := panel{proxy: netip.MustParseAddr("192.0.2.1"), prefix: "/private/"}
@@ -90,7 +125,10 @@ func TestPanelPostgres(t *testing.T) {
 			t.Fatal("excess privilege", q)
 		}
 	}
-	vault, e := cfg.vault()
+	panelEnv(t)
+	s.cfg.CursorKey = bytes.Repeat([]byte{3}, 32)
+	totpKey := bytes.Repeat([]byte{4}, 32)
+	vault, e := (Config{MasterKey: totpKey}).vault()
 	must(e)
 	seed := []byte(randomHex(10))
 	salt := []byte(randomHex(8))
@@ -102,6 +140,75 @@ func TestPanelPostgres(t *testing.T) {
 	must(e)
 	_, e = owner.pool.Exec(ctx, `INSERT INTO administration.membership VALUES($1,'platform')`, id)
 	must(e)
+	startup := &panel{store: s}
+	must(startup.validateStartup(ctx, true)) // read-only check on version 2
+	t.Setenv("ADMIN_TOTP_KEY", strings.Repeat("06", 32))
+	if err := startup.validateStartup(ctx, true); safeError(err) != "ADMIN_TOTP_SEED_UNREADABLE" {
+		t.Fatalf("legacy preflight accepted wrong key: %v", err)
+	}
+	migration, err := os.ReadFile("deploy/admin-migrations/003_totp_key.sql")
+	must(err)
+	for range 2 {
+		_, err = owner.pool.Exec(ctx, string(migration))
+		must(err)
+	}
+	// Simulate first enrollment inside a rolled-back transaction. Only the
+	// operator may initialize an empty installation through the create path.
+	enrollmentTx, err := owner.pool.Begin(ctx)
+	must(err)
+	defer rollback(enrollmentTx)
+	_, err = enrollmentTx.Exec(ctx, "UPDATE administration.accounts SET removed=true,active=false; SET LOCAL ROLE jazebeh_operator")
+	must(err)
+	if err := checkTOTPKey(ctx, enrollmentTx, totpKey, false, false); safeError(err) != "ADMIN_TOTP_ENROLLMENT_REQUIRED" {
+		t.Fatalf("empty database accepted without enrollment: %v", err)
+	}
+	must(checkTOTPKey(ctx, enrollmentTx, totpKey, false, true))
+	must(matchTOTPVerifier(ctx, enrollmentTx, totpVerifier(totpKey)))
+	must(enrollmentTx.Rollback(ctx))
+	if err := startup.validateStartup(ctx, false); safeError(err) != "ADMIN_TOTP_SEED_UNREADABLE" {
+		t.Fatalf("adopted incorrect key: %v", err)
+	}
+	t.Setenv("ADMIN_TOTP_KEY", hex.EncodeToString(totpKey))
+	_, e = owner.pool.Exec(ctx, `INSERT INTO administration.accounts(username,phone,salt,password_hash,seed)
+ VALUES('disabled','989123456780',$1,$2,$3)`, salt, salt, []byte("damaged"))
+	must(e)
+	if err := startup.validateStartup(ctx, false); safeError(err) != "ADMIN_TOTP_SEED_UNREADABLE" {
+		t.Fatalf("unreadable disabled account ignored: %v", err)
+	}
+	_, e = owner.pool.Exec(ctx, "DELETE FROM administration.accounts WHERE username='disabled'")
+	must(e)
+	must(startup.validateStartup(ctx, true))
+	var pins int
+	must(owner.pool.QueryRow(ctx, "SELECT count(*) FROM administration.totp_key_check").Scan(&pins))
+	if pins != 0 {
+		t.Fatal("failed startup or read-only check persisted a verifier")
+	}
+	must(startup.validateStartup(ctx, false))
+	must(startup.validateStartup(ctx, true))
+	must(matchTOTPVerifier(ctx, s.pool, totpVerifier(totpKey)))
+	for _, q := range []string{"DELETE FROM administration.totp_key_check", "UPDATE administration.totp_key_check SET verifier=verifier"} {
+		if _, err := s.pool.Exec(ctx, q); err == nil {
+			t.Fatal("console can replace the TOTP verifier")
+		}
+	}
+	health := func(want int) {
+		r := httptest.NewRequest("GET", "/health", nil)
+		r.RemoteAddr = "127.0.0.1:1234"
+		w := httptest.NewRecorder()
+		startup.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("health returned %d, want %d", w.Code, want)
+		}
+	}
+	health(200)
+	t.Setenv("ADMIN_TOTP_KEY", strings.Repeat("06", 32))
+	for _, preflight := range []bool{true, false} {
+		if err := startup.validateStartup(ctx, preflight); safeError(err) != "ADMIN_TOTP_KEY_MISMATCH" {
+			t.Fatalf("wrong key after enrollment: %v", err)
+		}
+	}
+	health(503)
+	t.Setenv("ADMIN_TOTP_KEY", hex.EncodeToString(totpKey))
 	var sms string
 	p := panel{store: s, prefix: "/private/", key: cfg.Pepper, vault: vault, proxy: netip.MustParseAddr("192.0.2.1"), idle: 15 * time.Minute, lifetime: 8 * time.Hour, writes: true, hashes: make(chan struct{}, 2), send: func(_ context.Context, _, code string) bool {
 		var free bool
@@ -236,6 +343,7 @@ func TestPanelPostgres(t *testing.T) {
 	provider := perform("provider-key-create", operationInput{Label: "SMS", Secret: "mock-secret"})["id"].(string)
 	perform("provider-key-assign", operationInput{Key: provider, Customer: customer})
 	perform("provider-key-rotate", operationInput{Key: provider, Secret: "mock-rotated"})
+	perform("provider-key-reactivate", operationInput{Key: provider, Secret: "mock-secret"})
 	perform("pause-admission", operationInput{})
 	var balance int
 	must(owner.pool.QueryRow(ctx, "SELECT balance_toman FROM customer_wallets WHERE customer_id=$1", customer).Scan(&balance))
