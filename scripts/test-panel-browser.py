@@ -1,4 +1,5 @@
 """Browser smoke test with synthetic data. Set CHROME to a local Chromium executable."""
+from itertools import product
 import os
 from pathlib import Path
 import shutil
@@ -16,7 +17,7 @@ window.fetch = async (path,options) => {
  let out={items:[{id:'sample',name:'<strong>Safe</strong>'}],next:'next'}
  if(path.endsWith('start'))out={csrf:'a',captcha:'captcha'}
  if(path.endsWith('login'))out={csrf:'b'}
- if(path.endsWith('verify'))out={csrf:'c',username:'tester',permissions:['keys.read'],actions:{'key-issue':'keys'},scopes:['senders:read'],idle:4}
+ if(path.endsWith('verify'))out={csrf:'c',username:'tester',permissions:['keys.read','providers.read'],actions:{'key-issue':'keys','provider-key-reactivate':'providers'},scopes:['senders:read'],idle:4}
  if(path.endsWith('key-issue')){
    if(data.Prepare) out={intent:'one-time'}
    else {
@@ -47,21 +48,28 @@ window.addEventListener('load',async()=>{
    q('#results button').click()
    await wait(60)
    check(calls.at(-1).data.Query===''&&calls.at(-1).data.Cursor==='next','filter snapshot')
-   q('.tools button').click()
-   document.querySelectorAll('dialog input').forEach(e=>e.value='test')
-   q('dialog button').click()
-   await wait(30)
-   const cancel=()=>q('dialog').dispatchEvent(new Event('cancel',{cancelable:true}))
-   check(!cancel(),'pending key dismissal')
-   await wait(100)
-   check(calls.at(-1).data.Intent==='one-time','intent')
-   check(!cancel()&&q('dialog pre').textContent.includes('test-only'),'one-time key')
-   q('dialog button').click()
-   await wait(100)
-   check(!document.body.textContent.includes('test-only'),'clear key')
-   const n=calls.length
-   await wait(4100)
-   check(calls.length===n&&!q('table')&&q('nav').hidden,'idle lock')
+   if(location.hash==='#reactivate'){
+     document.querySelectorAll('nav button')[1].click()
+     await wait(20)
+     check(q('.tools button').textContent==='Reactivate retired key','reactivation action')
+     q('.tools button').click()
+     check(q('dialog [name=Secret]').type==='password','protected reactivation input')
+     const n=calls.length
+     await wait(4100)
+     check(calls.length===n&&!q('table')&&q('nav').hidden&&!q('dialog input'),'idle lock')
+   }else{
+     q('.tools button').click()
+     document.querySelectorAll('dialog input').forEach(e=>e.value='test')
+     q('dialog button').click()
+     await wait(30)
+     const cancel=()=>q('dialog').dispatchEvent(new Event('cancel',{cancelable:true}))
+     check(!cancel(),'pending key dismissal')
+     await wait(100)
+     check(calls.at(-1).data.Intent==='one-time','intent')
+     check(!cancel()&&q('dialog pre').textContent.includes('test-only'),'one-time key')
+     q('dialog button').click()
+     check(!document.body.textContent.includes('test-only'),'clear key')
+   }
    document.body.textContent='PASS_BROWSER'
  }catch(e){document.body.textContent='FAIL '+e.message}
 })
@@ -73,12 +81,12 @@ with tempfile.TemporaryDirectory() as work:
     (root / "index.html").write_text(html.replace("assets/", ""))
     for name in ("app.css", "app.js"):
         shutil.copy(assets / name, root)
-    for width in (390, 1440):
+    for width, action in product((390, 1440), ("issue", "reactivate")):
         out = subprocess.run([browser, "--headless", "--disable-gpu",
                               "--disable-background-networking", "--no-first-run",
                               f"--user-data-dir={work}/profile", f"--window-size={width},840",
-                              "--virtual-time-budget=6000", "--dump-dom", (root / "index.html").as_uri()],
+                              "--virtual-time-budget=10000", "--dump-dom", (root / "index.html").as_uri()+"#"+action],
                              capture_output=True, text=True, timeout=30)
         if out.returncode or "<body>PASS_BROWSER</body>" not in out.stdout:
             raise SystemExit(out.stderr[-500:] + out.stdout[-500:])
-        print("PASS", width)
+        print("PASS", width, action)
