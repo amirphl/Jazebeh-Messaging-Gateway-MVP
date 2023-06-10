@@ -34,6 +34,7 @@ const actions = [
  ['sender-create','New sender','خط جدید','Number Label Sender?'],
  ['provider-key-create','New credential','کلید جدید','Label Secret'],
  ['provider-key-rotate','Rotate','تعویض کلید','Key Secret'],
+ ['provider-key-reactivate','Reactivate retired key','فعال‌سازی مجدد کلید قبلی','Key Secret'],
  ['providers/balance','Balance','موجودی','Key'],
  ['customer-price-set','Set price','ثبت تعرفه','Customer Amount'],
  ['wallet-topup','Top up','افزایش موجودی','Customer Amount Idempotency'],
@@ -140,7 +141,7 @@ function login(verify) {
     if(!verify){const msg=notice.textContent;await start();message(msg)}
   }
 }
-const columns = {wallets:'کیف پول‌ها',id:'شناسه',name:'نام',active:'فعال',created_at:'زمان ایجاد',customer_id:'شناسه مشتری',prefix:'پیشوند',scopes:'مجوزها',expires_at:'تاریخ انقضا',service_number:'شماره خط',label:'عنوان',sender_id:'شناسه خط',enabled:'فعال',valid_from:'شروع',valid_until:'پایان',is_global:'سراسری',unit_price_toman:'تعرفه (تومان)',effective_from:'شروع',effective_until:'پایان',actor:'عامل',balance_toman:'موجودی (تومان)',updated_at:'زمان تغییر',sequence:'ردیف',amount_toman:'مبلغ (تومان)',balance_before_toman:'موجودی قبلی',balance_after_toman:'موجودی جدید',operation:'عملیات',original_entry_id:'تراکنش اصلی',kind:'نوع',ref:'مرجع',provider_customer_id:'شناسه نزد ارائه‌دهنده',recipient:'گیرنده',status:'وضعیت',verification_state:'وضعیت تأیید',financial_state:'وضعیت مالی',finalization_reason:'علت نهایی‌سازی',charge_toman:'هزینه (تومان)',charge_entry_id:'تراکنش هزینه',submitted_at:'زمان ارسال',message_id:'شناسه پیام',observed_at:'زمان ثبت',provider_code:'کد ارائه‌دهنده',normalized_state:'وضعیت',sender:'فرستنده',received_at:'زمان دریافت',worker_recent:'فعالیت اخیر پردازشگر',sending_enabled:'ارسال فعال',inbound_enabled:'دریافت فعال',admission_open:'پذیرش باز',admission_paused:'توقف پذیرش',inbound_paused:'توقف دریافت',jobs:'صف',cooldowns:'توقف‌ها',inbound_checkpoint:'آخرین همگام‌سازی',customers:'مشتریان',reviews:'بررسی‌ها',due_at:'سررسید',lease_until:'مهلت پردازش',attempts:'تلاش‌ها',last_error_code:'آخرین خطا',blocked_until:'توقف تا',at:'زمان',action:'اقدام',target:'هدف',request_id:'شناسه درخواست',method:'روش',agent:'شناسه مرورگر',outcome:'نتیجه',details:'جزئیات',object_id:'شناسه مورد',seen:'آخرین فعالیت'}
+const columns = {wallets:'کیف پول‌ها',id:'شناسه',name:'نام',active:'فعال',created_at:'زمان ایجاد',customer_id:'شناسه مشتری',prefix:'پیشوند',scopes:'مجوزها',expires_at:'تاریخ انقضا',service_number:'شماره خط',label:'عنوان',sender_id:'شناسه خط',enabled:'فعال',valid_from:'شروع',valid_until:'پایان',is_global:'سراسری',unit_price_toman:'تعرفه (تومان)',effective_from:'شروع',effective_until:'پایان',actor:'عامل',balance_toman:'موجودی (تومان)',updated_at:'زمان تغییر',sequence:'ردیف',amount_toman:'مبلغ (تومان)',balance_before_toman:'موجودی قبلی',balance_after_toman:'موجودی جدید',operation:'عملیات',original_entry_id:'تراکنش اصلی',kind:'نوع',ref:'مرجع',provider_customer_id:'شناسه نزد ارائه‌دهنده',recipient:'گیرنده',status:'وضعیت',verification_state:'وضعیت تأیید',financial_state:'وضعیت مالی',finalization_reason:'علت نهایی‌سازی',charge_toman:'هزینه (تومان)',charge_entry_id:'تراکنش هزینه',submitted_at:'زمان ارسال',message_id:'شناسه پیام',observed_at:'زمان ثبت',provider_code:'کد ارائه‌دهنده',normalized_state:'وضعیت',sender:'فرستنده',received_at:'زمان دریافت',processing_ready:'آمادگی پردازش',submit_waiting_since:'شروع انتظار ارسال',status_waiting_since:'شروع انتظار وضعیت',status_enabled:'استعلام فعال',worker_recent:'فعالیت اخیر پردازشگر',sending_enabled:'ارسال فعال',inbound_enabled:'دریافت فعال',admission_open:'پذیرش باز',admission_paused:'توقف پذیرش',inbound_paused:'توقف دریافت',jobs:'صف',cooldowns:'توقف‌ها',inbound_checkpoint:'آخرین همگام‌سازی',customers:'مشتریان',reviews:'بررسی‌ها',due_at:'سررسید',lease_until:'مهلت پردازش',attempts:'تلاش‌ها',last_error_code:'آخرین خطا',blocked_until:'توقف تا',at:'زمان',action:'اقدام',target:'هدف',request_id:'شناسه درخواست',method:'روش',agent:'شناسه مرورگر',outcome:'نتیجه',details:'جزئیات',object_id:'شناسه مورد',seen:'آخرین فعالیت'}
 function home(data) {
   profile=data
   nav.hidden=$('#logout').hidden=false
@@ -210,7 +211,7 @@ function edit([op,en,faLabel,fields]){
       form.append(label)
       continue
     }
-    const input=field(form,k,t(...labels[k])+(f.endsWith('?')?t(' (optional)',' (اختیاری)'):''),k==='Secret'?'password':'text',f.endsWith('?'))
+    const input=field(form,k,(op==='provider-key-reactivate' && k==='Secret' ? t('Retired provider secret','کلید محرمانه قبلی') : t(...labels[k]))+(f.endsWith('?')?t(' (optional)',' (اختیاری)'):''),k==='Secret'?'password':'text',f.endsWith('?'))
     if(k==='Scopes'){
       input.placeholder=profile.scopes.join(',')
       form.append(el('small',t('Allowed scopes','مجوزهای مجاز')+' · '+profile.scopes.join(', ')))
