@@ -62,6 +62,7 @@ MIN_DISK_GIB=${MIN_DISK_GIB:-20}
 [[ $COMPOSE_PROJECT_NAME =~ ^[a-z0-9][a-z0-9_-]+$ ]] || fail "Invalid COMPOSE_PROJECT_NAME"
 [[ $MIN_MEMORY_GIB =~ ^[1-9][0-9]*$ ]] || fail "MIN_MEMORY_GIB must be a positive integer"
 [[ $MIN_DISK_GIB =~ ^[1-9][0-9]*$ ]] || fail "MIN_DISK_GIB must be a positive integer"
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 cd "$PROJECT_DIR"
 
 STEP="Check required tools and files"
@@ -86,149 +87,18 @@ running_console() {
 console_id=$(running_console)
 if [[ -n $console_id ]]; then
   [[ $console_id != *$'\n'* ]] || fail "Multiple administration replicas are unsupported"
-  [[ -f .env.admin && -f deploy/admin.yaml && -f deploy/admin-migrations/002_access.sql ]] || fail "Active console requires its environment, overlay and migration"
+  [[ -f .env.admin && -f deploy/admin.yaml && -f deploy/admin-migrations/002_access.sql && -f deploy/admin-migrations/003_totp_key.sql ]] || fail "Active console requires its environment, overlay and migration"
   mode=$(stat -c '%a' .env.admin)
   (( (8#$mode & 8#077) == 0 )) || fail ".env.admin must be private"
 fi
 
-STEP="Validate environment without printing secrets"
-ENV_SUMMARY=$(python3 - "$console_id" <<'PY'
-import datetime
-import ipaddress
-import pathlib
-import re
-import sys
-import urllib.parse
-import zoneinfo
-
-
-def load(name):
-    values = {}
-    for number, original in enumerate(pathlib.Path(name).read_text().splitlines(), 1):
-        line = original.strip()
-        if not line or line.startswith('#'):
-            continue
-        if line.startswith('export '):
-            line = line[7:].lstrip()
-        if '=' not in line:
-            raise ValueError(f'{name}:{number} is not KEY=VALUE')
-        key, value = line.split('=', 1)
-        key = key.strip()
-        value = value.strip()
-        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key):
-            raise ValueError(f'{name}:{number} has an invalid key')
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('\"', "'"):
-            value = value[1:-1]
-        values[key] = value
-    return values
-
-
-def require(values, *keys):
-    for key in keys:
-        if not values.get(key, '').strip():
-            raise ValueError(f'{key} is required and must not be empty')
-
-
-def boolean(values, key):
-    value = values.get(key, 'false').lower()
-    if value not in ('true', 'false'):
-        raise ValueError(f'{key} must be true or false')
-    return value == 'true'
-
-
-def positive(values, key, allow_zero=False):
-    try:
-        number = int(values.get(key, '0'))
-    except ValueError:
-        raise ValueError(f'{key} must be an integer')
-    if number < 0 or (number == 0 and not allow_zero):
-        raise ValueError(f'{key} must be ' + ('nonnegative' if allow_zero else 'positive'))
-    return number
-
-
-try:
-    app = load('.env.app')
-    db = load('.env.db')
-    require(app, 'APP_PORT', 'DATABASE_URL', 'API_KEY_PEPPER', 'CURSOR_SECRET',
-            'CANDOO_BASE_URL', 'CANDOO_TIMEZONE',
-            'CANDOO_CORRELATION_START', 'MAX_PENDING_JOBS', 'MAX_DATABASE_BYTES')
-    require(db, 'POSTGRES_DB', 'POSTGRES_USER', 'POSTGRES_PASSWORD', 'APP_DB_PASSWORD')
-    if db['POSTGRES_USER'] == 'jazebeh_app':
-        raise ValueError('POSTGRES_USER must be a separate bootstrap administrator')
-    if app['APP_PORT'] != '8080':
-        raise ValueError('APP_PORT must be 8080 to match the loopback Compose mapping')
-    for key in ('API_KEY_PEPPER', 'CURSOR_SECRET'):
-        value = app[key]
-        if len(value) < 64 or len(value) % 2 or not re.fullmatch(r'[0-9a-fA-F]+', value):
-            raise ValueError(f'{key} must be hex encoding of at least 32 bytes')
-    master = app.get('PROVIDER_MASTER_KEY', '')
-    if not re.fullmatch(r'[0-9a-fA-F]{64}', master) or master.lower() in (app['API_KEY_PEPPER'].lower(), app['CURSOR_SECRET'].lower()):
-        raise ValueError('PROVIDER_MASTER_KEY must be an independent 32-byte hex secret')
-    if any(marker in app.get('CANDOO_API_KEY', '').upper() for marker in ('YOUR_', 'PASTE', 'CHANGE_ME')):
-        raise ValueError('CANDOO_API_KEY still contains a placeholder')
-    url = urllib.parse.urlparse(app['CANDOO_BASE_URL'])
-    if url.scheme != 'https' or not url.hostname or url.username or url.query or url.fragment or url.path not in ('', '/'):
-        raise ValueError('CANDOO_BASE_URL must be a bare HTTPS origin')
-    if boolean(app, 'ALLOW_INSECURE_PROVIDER_HTTP'):
-        raise ValueError('ALLOW_INSECURE_PROVIDER_HTTP must be false in production')
-    for key in ('API_KEY_PEPPER', 'CURSOR_SECRET'):
-        if app[key] == app.get('CANDOO_API_KEY', ''):
-            raise ValueError('Provider and application secrets must be different')
-    for cidr in app.get('TRUSTED_PROXY_CIDRS', '').split(','):
-        if cidr.strip():
-            ipaddress.ip_network(cidr.strip(), strict=False)
-    zoneinfo.ZoneInfo(app['CANDOO_TIMEZONE'])
-    positive(app, 'CANDOO_CORRELATION_START', allow_zero=True)
-    positive(app, 'MAX_PENDING_JOBS')
-    positive(app, 'MAX_DATABASE_BYTES')
-    send = boolean(app, 'CANDOO_SEND_ENABLED')
-    status = boolean(app, 'CANDOO_STATUS_ENABLED')
-    inbound = boolean(app, 'CANDOO_INBOUND_ENABLED')
-    if inbound:
-        require(app, 'CANDOO_API_KEY')
-    if send and not status:
-        raise ValueError('CANDOO_STATUS_ENABLED=true is required when sending is enabled')
-    if send:
-        positive(app, 'CANDOO_MESSAGES_PER_SECOND')
-        positive(app, 'CANDOO_REQUESTS_PER_SECOND')
-    if status:
-        positive(app, 'CANDOO_STATUS_REQUESTS_PER_SECOND')
-    if inbound:
-        positive(app, 'CANDOO_INBOUND_REQUESTS_PER_SECOND')
-        require(app, 'INBOUND_START_AT')
-        datetime.datetime.fromisoformat(app['INBOUND_START_AT'].replace('Z', '+00:00'))
-    database_url = urllib.parse.urlparse(app['DATABASE_URL'])
-    if database_url.scheme not in ('postgres', 'postgresql') or database_url.hostname != 'db':
-        raise ValueError('DATABASE_URL must use the Compose db hostname')
-    if database_url.port != 5432:
-        raise ValueError('DATABASE_URL must use db:5432')
-    if database_url.username != 'jazebeh_app':
-        raise ValueError('DATABASE_URL must use the jazebeh_app role')
-    if urllib.parse.unquote(database_url.password or '') != db['APP_DB_PASSWORD']:
-        raise ValueError('DATABASE_URL password does not match APP_DB_PASSWORD')
-    if database_url.path.lstrip('/') != db['POSTGRES_DB']:
-        raise ValueError('DATABASE_URL database does not match POSTGRES_DB')
-    if sys.argv[1]:
-        admin = load('.env.admin')
-        require(admin, 'ADMIN_SMS_KEY', 'ADMIN_PROXY_IP', 'ADMIN_PREFIX', 'ADMIN_TOTP_KEY',
-                'ADMIN_AUTH_KEY', 'ADMIN_SMS_SENDER', 'DATABASE_URL', 'CURSOR_SECRET')
-        for key in ['PROVIDER_MASTER_KEY','API_KEY_PEPPER']:
-            if admin.get(key,'').lower() != app[key].lower():
-                raise ValueError(f'Console {key} mismatch')
-        if admin['ADMIN_SMS_KEY'] == app.get('CANDOO_API_KEY'):
-            raise ValueError('Dedicated admin SMS credentials required')
-        panel_db = urllib.parse.urlparse(admin['DATABASE_URL'])
-        if (panel_db.hostname, panel_db.port, panel_db.path, panel_db.username) != ('db',5432,database_url.path,'jazebeh_console'):
-            raise ValueError('Console must use the restricted role on the gateway database')
-    print('true' if send else 'false', 'true' if status else 'false', 'true' if inbound else 'false', app['APP_PORT'], 'true' if app.get('CANDOO_API_KEY') else 'false')
-except (ValueError, KeyError, zoneinfo.ZoneInfoNotFoundError) as error:
-    sys.exit(f'Environment validation failed: {error}')
-PY
-)
-read -r SEND_ENABLED STATUS_ENABLED INBOUND_ENABLED APP_PORT HAS_ENV_KEY <<<"$ENV_SUMMARY"
-
 COMPOSE=(docker compose --project-name "$COMPOSE_PROJECT_NAME" -f compose.yaml -f deploy/production.yaml)
 if [[ -n $console_id ]]; then COMPOSE+=(-f deploy/admin.yaml); fi
+
+STEP="Validate environment without printing secrets"
+ENV_SUMMARY=$(python3 "$script_dir/check-production-env.py" "$console_id" "${COMPOSE[@]}")
+read -r SEND_ENABLED STATUS_ENABLED INBOUND_ENABLED APP_PORT HAS_ENV_KEY <<<"$ENV_SUMMARY"
+
 "${COMPOSE[@]}" config --quiet
 
 STEP="Check memory, disk, and loopback port"
@@ -321,6 +191,11 @@ for attempt in $(seq 1 60); do
   sleep 2
 done
 [[ $healthy == true ]] || fail "Project database did not become healthy"
+
+if [[ -n $console_id ]]; then
+  STEP="Validate the candidate console configuration and encrypted accounts before shutdown"
+  "${COMPOSE[@]}" run --rm --no-deps --pull never -T console admin-check
+fi
 
 STEP="Quiesce the console before stopping the gateway"
 current_console=$(running_console)
