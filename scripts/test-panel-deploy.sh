@@ -5,10 +5,13 @@ umask 077
 cd "$(dirname "$0")/.."
 work=$(mktemp -d /tmp/jazebeh-deploy-test.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
+if [[ ${CHECK_REAL_COMPOSE:-0} == 1 ]]; then export REAL_DOCKER=$(command -v docker); fi
 export PATH="$work/bin:$PATH" PROJECT_DIR="$work" COMPOSE_PROJECT_NAME="test-${work##*.}"
 COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME,,}
 mkdir -p "$work/bin" "$work/deploy/admin-migrations"
-touch "$work"/{compose.yaml,Dockerfile,go.mod,go.sum,deploy/production.yaml,deploy/admin.yaml,deploy/admin-migrations/002_access.sql}
+touch "$work"/{Dockerfile,go.mod,go.sum,deploy/admin-migrations/002_access.sql,deploy/admin-migrations/003_totp_key.sql}
+cp compose.yaml "$work/"
+cp deploy/{production,admin}.yaml "$work/deploy/"
 cat > "$work/.env.db" <<'ENV'
 POSTGRES_USER=owner
 POSTGRES_DB=postgres
@@ -28,19 +31,40 @@ PROVIDER_MASTER_KEY=$(printf '02%.0s' {1..32})
 CURSOR_SECRET=$(printf '03%.0s' {1..32})
 EOF2
 sed 's/jazebeh_app/jazebeh_console/' "$work/.env.app" > "$work/.env.admin"
-cat >> "$work/.env.admin" <<'ENV'
-ADMIN_SMS_KEY=test
+cat >> "$work/.env.admin" <<ENV
+ADMIN_SMS_KEY=fake-sms-test-key
 ADMIN_PROXY_IP=192.0.2.1
-ADMIN_PREFIX=test
-ADMIN_TOTP_KEY=test
-ADMIN_AUTH_KEY=test
-ADMIN_SMS_SENDER=test
+ADMIN_PREFIX=$(printf 'aa%.0s' {1..24})
+ADMIN_TOTP_KEY=$(printf '04%.0s' {1..32})
+ADMIN_AUTH_KEY=$(printf '05%.0s' {1..32})
+ADMIN_SMS_SENDER=9812345
+ADMIN_IDLE=1m3.5s
+ADMIN_LIFETIME=8h
+ADMIN_WRITES=false
 ENV
+cp "$work/.env.admin" "$work/valid"
+python3 -c "import hmac; print(hmac.digest(bytes([4])*32,b'jazebeh/admin-totp/v1','sha256').hex())" > "$work/verifier"
 cat > "$work/bin/docker" <<'MOCK'
 #!/usr/bin/env bash
 set -eu
 echo "$*" >> trace
 case "$*" in
+ *' config --format json')
+   if [[ -n ${REAL_DOCKER:-} ]]; then exec "$REAL_DOCKER" "$@"; fi
+   python3 - <<'PYENV'
+import json, pathlib
+def env(name):
+    return dict(line.split('=', 1) for line in pathlib.Path('.env.'+name).read_text().splitlines())
+print(json.dumps({'services': {k: {'environment': env(v)} for k,v in
+    [('app','app'), ('db','db'), ('console','admin')]}}))
+PYENV
+   ;;
+ *'psql -X -qAt'*)
+   if [[ -n ${PANEL_PIN_TEST_URL:-} && $(cat verifier) != legacy ]]; then
+     exec psql -X -qAt -v ON_ERROR_STOP=1 "$PANEL_PIN_TEST_URL"
+   fi
+   cat >/dev/null; cat verifier;;
+ *'console admin-check') [[ ! -f bad_candidate ]];;
  'ps -q '*) if [[ -f active ]]; then echo console_id; fi;;
  'info --format '*) echo "$PWD";;
  'inspect -f '*Running*) echo true;;
@@ -57,6 +81,28 @@ printf '#!/bin/sh\nexit 0\n' > "$work/bin/curl"
 cp "$work/bin/curl" "$work/bin/ss"
 chmod 700 "$work/bin/"*
 export HTTP_PROXY=http://example.invalid MIN_MEMORY_GIB=1 MIN_DISK_GIB=1 CONFIRM_PRODUCTION=DEPLOY_JAZEBEH
+touch "$work/active"
+bash scripts/deploy-production.sh --check > "$work/report" 2>&1 || { cat "$work/report"; exit 1; }
+for invalid in ADMIN_PREFIX=short ADMIN_PROXY_IP=invalid ADMIN_PROXY_IP=0.0.0.0 ADMIN_AUTH_KEY=test \
+  ADMIN_TOTP_KEY=wrong ADMIN_SMS_SENDER=123 ADMIN_IDLE=59s ADMIN_LIFETIME=25h ADMIN_LIFETIME=1m \
+  ADMIN_WRITES=yes ADMIN_IDLE=1second CURSOR_SECRET=bad \
+  "ADMIN_AUTH_KEY=$(printf '04%.0s' {1..32})" "ADMIN_TOTP_KEY=$(printf '06%.0s' {1..32})"; do
+  sed "s/^${invalid%%=*}=.*/$invalid/" "$work/valid" > "$work/.env.admin"
+  if bash scripts/deploy-production.sh --check > "$work/report" 2>&1; then
+    echo "Accepted invalid ${invalid%%=*}"; exit 1
+  fi
+  grep -q 'Environment validation failed' "$work/report" || { cat "$work/report"; exit 1; }
+  if grep -Eq 'fake-sms-test-key|040404040404|060606060606' "$work/report"; then exit 1; fi
+done
+cp "$work/valid" "$work/.env.admin"
+echo 'PASS configuration and verifier checks'
+touch "$work/bad_candidate"
+echo legacy > "$work/verifier"
+if bash scripts/deploy-production.sh > "$work/report" 2>&1; then exit 1; fi
+grep -q 'console admin-check' "$work/trace"
+if grep -Eq 'stop console|stop app|app migrate|pg_dump' "$work/trace"; then exit 1; fi
+echo 'PASS candidate rejected before shutdown'
+rm "$work/bad_candidate" "$work/active"
 for scenario in disabled running unhealthy; do
   : > "$work/trace"
   if [[ $scenario != disabled ]]; then touch "$work/active"; fi
@@ -71,8 +117,8 @@ for scenario in disabled running unhealthy; do
   if [[ $scenario == disabled ]]; then
     if grep -Eq 'stop console|force-recreate|admin.yaml' "$work/trace"; then exit 1; fi
   else
-    awk '/stop console/ && !stop{stop=NR} /stop app/{app=NR} /pg_dump/{backup=NR} /app migrate/{mig=NR} /psql -X/{panel=NR} /force-recreate/{up=NR}
-         END {exit !(stop && stop<app && app<backup && backup<mig && mig<panel && panel<up)}' "$work/trace"
+    awk '/console admin-check/{check=NR} /stop console/ && !stop{stop=NR} /stop app/{app=NR} /pg_dump/{backup=NR} /app migrate/{mig=NR} /psql -X/{panel=NR} /force-recreate/{up=NR}
+         END {exit !(check && check<stop && stop<app && app<backup && backup<mig && mig<panel && panel<up)}' "$work/trace"
   fi
   echo "PASS $scenario"
 done
