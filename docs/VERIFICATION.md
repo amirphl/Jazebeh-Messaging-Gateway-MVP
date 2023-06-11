@@ -1,6 +1,6 @@
 # Verification status and release gates
 
-This package contains actual Go source, SQL migrations, one Dockerfile, one Compose file, generated contract bindings, admin commands and test code. It is not a prebuilt or production-certified container image.
+The repository includes Go source, SQL migrations, Docker and Compose configuration, generated contract bindings, the optional administration console and test code. Review [open high-priority defects](KNOWN-ISSUES.md#high-priority) and [remaining release checks](KNOWN-ISSUES.md#remaining-release-checks) before rollout. Earlier live observations apply only to the configurations described below.
 
 ## December 29–30, 2026 verification of 1.1
 
@@ -19,6 +19,19 @@ The following work ran locally with native Go and PostgreSQL. No production migr
 ### Migration 006 regression coverage
 
 Native tests use a disposable PostgreSQL cluster and mock provider. They cover adoption of an existing vault, wrong or missing master keys, private rotation rejection, non-overlapping credential handoff, isolated submission failures, shared status cooldowns across two worker objects, expiry during a cooldown, repeated conflicting rechecks, retention changes and detection of a missing financial review flag. These tests do not simulate process failover under load or send live SMS.
+
+### Gateway 009 and administration 003 regression coverage
+
+The following checks ran locally against the working tree. These changes have not been deployed to production.
+
+| Check | Evidence and limits |
+|---|---|
+| Gateway readiness and admission | [PostgreSQL tests](../postgres_test.go) terminated the lock-owning backend, acquired a replacement lock and checked the old heartbeat, stale timestamps, separate submission and status stalls, restoration of progress, admission thresholds and the database-size guard. Timers were advanced using test data. Multi-process failover under sustained load remains unverified. |
+| Mixed-provider jobs | [Six simulated providers](../processing_test.go) held calls open until independent workers reached each stage. All six messages settled. This tests lease isolation with controlled responses. It does not measure production throughput. |
+| Retired credentials | [Regression tests](../provider_reactivation_test.go) covered concurrent retries, ownership, unreadable ciphertext, audit records, pinned historical versions and stale environment settings. Verify actual provider acceptance independently. |
+| Console authentication and authorization | [Integration tests](../console_test.go) and [operator checks](../scripts/test-panel.sh) exercised first enrollment, legacy seed verification, key mismatches, restricted roles, OTP replay, concurrent verification, confirmations, audit rollback and bulk outcomes. The SMS sender was simulated. |
+| Deployment | [Deployment tests](../scripts/test-panel-deploy.sh) covered invalid settings and wrong verifiers, failure before shutdown, stopped and running consoles and failed health checks. The configuration parser and PostgreSQL verifier query were also exercised locally. Container lifecycle commands were simulated. |
+| Browser | [Chromium fixtures](../scripts/test-panel-browser.py) passed at 390 and 1440 pixels for ordinary idle cleanup, one-time key handling and the reactivation form. A separate experiment held a list request open and reproduced [H6](KNOWN-ISSUES.md#h6--a-stalled-request-can-keep-the-admin-screen-visible) at both widths. The passing suite does not exercise that condition. |
 
 ### Interpreting the live delivery result
 
@@ -40,6 +53,13 @@ sh -n scripts/init-env.sh
 git diff --check
 ```
 
+For the console and worker checks, use an unprivileged user with PostgreSQL 18 tools and `btree_gist`. The panel script creates a private cluster with two disposable databases. It also runs deployment simulations. Set `CHECK_REAL_COMPOSE=1` to parse the synthetic configuration using the installed Docker Compose CLI. The browser fixture requires Chromium. Never point `PANEL_FRESH_CLUSTER_URL` at a shared database.
+
+```sh
+CHECK_REAL_COMPOSE=1 bash scripts/test-panel.sh
+CHROME=/path/to/chromium python3 scripts/test-panel-browser.py
+```
+
 ## Earlier MVP verification record
 
 These earlier results describe the original build environment. Repeat image, vulnerability and restore checks against the release candidate.
@@ -55,6 +75,8 @@ These earlier results describe the original build environment. Repeat image, vul
 The supplied Candoo API document establishes the documented send/status paths, status codes, limits and inbound API, but does not show a complete delivery-status response example, exact archive-by-customerId path, guaranteed provider idempotency, inbound filter ordering or confirmed timestamp timezone. The mock tests are evidence of adapter logic only, not a provider conformance certificate. Before enabling live sending, use the actual Candoo sandbox to validate the response shape, active/archived status IDs and date, rate limits, credentials, sender numbers and inbound paging/timezone. Do not guess missing provider contracts. The app deliberately refuses to construct an archive-by-customerId URL until an operator supplies a confirmed pattern.
 
 ## Release checklist
+
+Review [H4–H6](KNOWN-ISSUES.md#high-priority) for the capabilities being enabled. Verify the [admin release gates](administration.md#remaining-limitations-and-release-gates) before exposing the console. Record the revision and results from staging, including any unresolved limitations.
 
 1. Run `go mod tidy`, `make check-contract`, `go vet ./...`, `go test -race ./...`, `go build ./...` using the pinned dependencies; run `govulncheck ./...` with a current installed scanner. Commit generated module checksums and verify clean regeneration.
 2. Start the two containers with sending/status/inbound disabled. Confirm migrations, non-superuser DB app role, health, API key issuance, sender and provider assignments, pricing, funding, Swagger UI and OpenAPI download.
