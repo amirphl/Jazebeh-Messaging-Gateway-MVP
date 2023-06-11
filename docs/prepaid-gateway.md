@@ -1,6 +1,6 @@
 # Jazebeh 1.1 — outbound messaging and prepaid billing
 
-This is the engineering reference for the Go gateway with migrations [004](../migrations/004_prepaid.sql), [005](../migrations/005_require_provider_assignment.sql) and [006](../migrations/006_provider_safety.sql). For setup and incident response use [prepaid operations](prepaid-operations.md). For customer integrations use the [API contract](CONTRACT.md), [English guide](customer-api-guide.md) or [Persian guide](customer-api-guide.fa.md). [Verification records](VERIFICATION.md) distinguish real SMS results from simulated failures.
+This is the engineering reference for the Go gateway with migrations [004](../migrations/004_prepaid.sql), [005](../migrations/005_require_provider_assignment.sql) and later migrations through [009](../migrations/009_processing_health.sql). For setup and incident response use [prepaid operations](prepaid-operations.md). For customer integrations use the [API contract](CONTRACT.md), [English guide](customer-api-guide.md) or [Persian guide](customer-api-guide.fa.md). [Verification records](VERIFICATION.md) distinguish real SMS results from simulated failures.
 
 ## What happens to a send
 
@@ -8,7 +8,7 @@ This is the engineering reference for the Go gateway with migrations [004](../mi
 2. In [Store.accept](../store.go), claim the customer and idempotency key. A matching committed request returns its original acceptance response before new admission, routing, pricing or wallet checks. Authentication and request validation still apply.
 3. For new work, check admission, customer and key activity, sender ownership, an explicit enabled provider route and an active price. The sender line, customer authentication key and upstream credential are three separate things.
 4. Calculate the full cost using checked signed 64-bit integer TOMAN. Each message costs one unit regardless of segmentation. Bulk-copy the messages and jobs, post one debit, allocate its cost to each message and save the response. Commit synchronously before HTTP 202. Any failure rolls back the entire request, including the idempotency claim. No provider HTTP call occurs in this transaction.
-5. The [worker](../workers.go) claims eligible jobs with expiring leases and `FOR UPDATE SKIP LOCKED`. It groups by credential version, observes aggregate rate limits and uses provider batches of at most 100 messages. It locks and rechecks the route before recording the attempt, correlation ID association, submission time and deadline. It commits before contacting Candoo.
+5. The [worker](../workers.go) claims eligible jobs with expiring leases and `FOR UPDATE SKIP LOCKED`. Each claim leases only jobs matching the first eligible credential version within a bounded candidate window. Other versions remain available to concurrent workers once the claim transaction ends. The worker observes local rate limits and uses provider batches of at most 100 messages. It locks and rechecks the route before recording the attempt, correlation ID association, submission time and deadline. It commits before contacting Candoo.
 6. An accepted provider response schedules a delayed status check. A missing or ambiguous response schedules reconciliation. Each result must still own its job claim token. Provider ID conflicts are isolated and treated as unresolved.
 7. The status worker records evidence, applies the settlement rules below and deletes completed jobs. PostgreSQL commits the message change, any refund, history and job changes together. The original message, request, attempts, allocations and ledger remain available.
 
@@ -97,7 +97,7 @@ Review the [known issues and release checks](KNOWN-ISSUES.md) for current risks,
 
 Every HTTP replica can accept transactions. One PostgreSQL advisory-lock holder runs submission, status, inbound, queue recovery and reconciliation. The submission decision uses the lock-owning session. Losing the session stops that instance and allows a standby to acquire leadership. Expired in-flight submission leases enter reconciliation. The default lease is 60 seconds. Keep provider limits consistent across instances. Fresh lookups and ingress rate limits remain local to each process.
 
-`MAX_PENDING_JOBS` counts all jobs, including deliberate status waits. For steady successful submission, estimate waiting jobs as messages per second × 64,800 seconds. These are sizing estimates before retries and backlog.
+`MAX_PENDING_JOBS` counts all unsent submission jobs and due status or reconciliation jobs. A future status check consumes storage and becomes part of the backlog only when due. For steady successful submission, estimate waiting jobs as messages per second × 64,800 seconds. These are sizing estimates before retries and backlog.
 
 | Messages per second | Jobs waiting at hour 18 |
 |---:|---:|
@@ -109,6 +109,6 @@ Every HTTP replica can accept transactions. One PostgreSQL advisory-lock holder 
 | 1,000 | 64,800,000 |
 | 2,000 | 129,600,000 |
 
-The default one-million-job threshold is reached around 15.4 sustained messages per second. Admission is checked periodically and can overshoot. Before increasing traffic, measure database, WAL, queue, rate-limit and settlement capacity. Consider separate limits for queued sends and delayed checks.
+Admission is sampled every two seconds and can overshoot. Set a nonzero `MAX_DATABASE_BYTES` in production to bound storage used by future checks and historical data. Reserve separate space for WAL and backups. Verify that status processing keeps pace as delayed checks come due.
 
 Open work includes production throughput and failover validation, per-credential or distributed rate limiting, per-account inbound polling, a dedicated dispute-resolution workflow and master-key re-encryption tooling. The platform currently provides an auditable prepaid wallet. Double-entry accounting, card payments, invoices, discounts, segment pricing, low-balance alerts, dashboards, customer webhooks and additional provider adapters remain outside this release.
