@@ -1,6 +1,6 @@
 # Jazebeh Messaging Gateway 1.1
 
-Jazebeh is a prepaid multi-customer SMS gateway for Candoo. The default Compose deployment runs one Go application and one PostgreSQL database. PostgreSQL stores the queue, financial ledger and routing state. The existing Nginx remains under your control. An [optional admin console](docs/administration.md) runs separately. This is source code, not a prebuilt image. Read [verification and release gates](docs/VERIFICATION.md) before enabling real sending.
+Jazebeh is a prepaid multi-customer SMS gateway for Candoo. The default Compose deployment runs one Go application and one PostgreSQL database. PostgreSQL stores the queue, financial ledger and routing state. The existing Nginx remains under your control. An [optional admin console](docs/administration.md) runs separately. This is source code, not a prebuilt image. Review [open defects and operational risks](docs/KNOWN-ISSUES.md) and [verification and release gates](docs/VERIFICATION.md) before enabling real sending or exposing the console.
 
 ```text
 Customers -- HTTPS / X-API-Key --> your existing Nginx
@@ -98,7 +98,7 @@ Other CLI commands (all after `docker compose exec -T app /app/jazebeh admin`):
 | `unknown-list` | List unresolved/manual-review message IDs and provider correlation IDs |
 | `status-recheck` | `--message UUID`; schedules status lookup, never resends; safe to retry, active checks continue unchanged |
 | `provider-balance` | Check Candoo credit for `--key UUID` or the environment account when omitted |
-| `provider-key-create`, `provider-key-list`, `provider-key-rotate` | Register, list or rotate provider credentials. Read secrets from protected standard input. |
+| `provider-key-create`, `provider-key-list`, `provider-key-rotate`, `provider-key-reactivate` | Register, list, rotate or [restore a retired provider key](docs/prepaid-operations.md#reactivating-a-retired-provider-key). Read secrets from protected standard input. |
 | `provider-key-assign`, `provider-key-unassign`, `provider-key-reassign` | Manage exclusive outbound ownership |
 | `provider-key-enable`, `provider-key-disable` | Resume or pause new dispatch decisions |
 | `customer-price-set`, `customer-price-show` | Configure or inspect the current unit price in TOMAN |
@@ -281,7 +281,7 @@ Initial values for your 12 GB RAM / 24+ core server:
 
 CPU is not hard-pinned. Raise concurrency or pool size only after measurement. At low traffic, the queue polling interval is the batching window; it is configurable. An advisory lock elects one worker leader. All HTTP replicas can accept requests. Ingress and fresh lookup limits are local to each process. The initial throughput goal is 2,000 accepted messages/second for batches; no guarantee is claimed without real benchmarks.
 
-The queue high-water check is periodic, not a transactional hard quota; it can overshoot briefly by concurrent accepts. Set `MAX_PENDING_JOBS` and `MAX_DATABASE_BYTES` to keep safe headroom. Admission closure rejects new messages with 503 but permits idempotent replays. The physical disk/WAL budget remains an operator responsibility. Do not disable PostgreSQL `fsync`, `synchronous_commit` or full-page writes to improve benchmark scores.
+Gateway migration 009 adds [shared processing readiness](docs/prepaid-operations.md#processing-readiness). Leader loss or stalled submission or status processing makes `/health` return 503 and closes new admission. `MAX_PENDING_JOBS` counts submissions and due checks. Future checks count toward `MAX_DATABASE_BYTES`. The queue high-water check is periodic, not a transactional hard quota; it can overshoot briefly by concurrent accepts. Set `MAX_PENDING_JOBS` and `MAX_DATABASE_BYTES` to keep safe headroom. Admission closure rejects new messages with 503 but permits idempotent replays. The physical disk/WAL budget remains an operator responsibility. Do not disable PostgreSQL `fsync`, `synchronous_commit` or full-page writes to improve benchmark scores.
 
 ## 6. Development and verification
 
@@ -337,6 +337,8 @@ All message, attempt, status-history, inbound, idempotency and audit records are
 
 ## 8. Production deployment
 
+For an existing production gateway at `60c8bd0` with migrations 001–003, follow the [prepaid and console upgrade runbook](docs/upgrade-from-60c8bd0.md) before deploying. It covers the closed migration, exclusive provider assignments, wallet funding, canary and recovery.
+
 On the Linux production host, use `/srv/Jazebeh-Messaging-Gateway-MVP` or set `PROJECT_DIR` to the checkout. Initialize secrets once with `./scripts/init-env.sh`; it refuses to overwrite existing files. Keep `.env.app` and `.env.db` at mode 600. Set a nonzero `MAX_DATABASE_BYTES` and a queue limit appropriate for the shared disk, including headroom for PostgreSQL WAL, backups, Docker images and other containers. Set Candoo credentials and confirmed rates before enabling provider jobs. Set `TRUSTED_PROXY_CIDRS` to the observed Nginx peer when available; an empty value rate-limits by socket peer. Provider sending and inbound synchronization each require an additional explicit confirmation when enabled.
 
 Run the read-only preflight first:
@@ -354,7 +356,7 @@ CONFIRM_PRODUCTION=DEPLOY_JAZEBEH bash scripts/deploy-production.sh
 # Add CONFIRM_INBOUND=YES if CANDOO_INBOUND_ENABLED=true.
 ```
 
-The script serializes deployments for the Compose project, checks memory, Docker and backup filesystem space, builds the image, and starts the database without recreating an existing container. It stops any running console before stopping the gateway, takes a checksummed backup, applies gateway migrations, checks the provider if enabled and waits for gateway health. If the console was running, it then applies privileged console upgrades, recreates the console and checks its health. A stopped or absent console stays offline. See [console release and recovery](docs/administration.md#upgrading-an-existing-console). Expect an interruption during upgrades. A failure after the app stops can leave it stopped; inspect the reported step and backup before retrying. It never runs `compose down`, deletes volumes, edits Nginx, or intentionally changes other projects. `--check` does not run a deployment. Use the same project name for custom deployments by exporting `COMPOSE_PROJECT_NAME` before operational commands. Changing PostgreSQL configuration or image requires a separate planned database restart; this script deliberately does not recreate an existing database container.
+The script serializes deployments for the Compose project, checks memory, Docker and backup filesystem space, builds the image, and starts the database without recreating an existing container. For a running console it validates the resolved settings and runs the new image’s read-only `admin-check` before stopping either service. It stops any running console before stopping the gateway, takes a checksummed backup, applies gateway migrations, checks the provider if enabled and waits for gateway health. If the console was running, it then applies privileged console upgrades, recreates the console and checks its health. A stopped or absent console stays offline. See [console release and recovery](docs/administration.md#upgrading-an-existing-console). Expect an interruption during upgrades. A failure after the app stops can leave it stopped; inspect the reported step and backup before retrying. It never runs `compose down`, deletes volumes, edits Nginx, or intentionally changes other projects. `--check` does not run a deployment. Use the same project name for custom deployments by exporting `COMPOSE_PROJECT_NAME` before operational commands. Changing PostgreSQL configuration or image requires a separate planned database restart; this script deliberately does not recreate an existing database container.
 
 `deploy/production.yaml` sets the application profile: pool 40/8, 16 submit workers, four status/report workers, 64 HTTP connections, provider batches of 100, and a 1400 MiB Go memory target. Compose limits PostgreSQL to 8 GiB and the app to 2 GiB; these are limits rather than reserved memory or CPU. The initial preflight requires 10 GiB available RAM; when this project's database is already running it requires 2 GiB available, because existing database usage is already reflected in that measurement. It requires 20 GiB free on each checked filesystem by default. These checks are snapshots, not guarantees against later disk or memory exhaustion; monitor host and container usage, retained backups, and PostgreSQL WAL. Provider rates must come from the Candoo contract.
 
