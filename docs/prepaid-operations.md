@@ -80,6 +80,16 @@ Every outbound customer needs one enabled provider credential. Each credential c
 
 Verify that the destination account can use the customer's sender before assignment. Unsent messages follow the current route at dispatch. Removing or disabling an assignment blocks acceptance and pauses dispatch, while validity timers continue. Disabling does not revoke the key at Candoo. In-flight submissions and status requests still use the pinned version. Inbox polling uses the environment credential. Use `provider-balance --key UUID` for a specific account. Without that flag the command uses the environment credential.
 
+### Reactivating a retired provider key
+
+Use `provider-key-reactivate` with the credential UUID and the previously used secret from protected standard input. The operation requires an actor. It validates the encrypted version, reuses its original ID, retains its cooldowns and records the action. It preserves ownership, enabled state and all historical lookups. Retrying for the current secret is safe. A secret from another credential or an unknown secret is rejected. Verify that the provider still accepts the old key before restoring it.
+
+```sh
+/app/jazebeh admin provider-key-reactivate --key "$KEY" --actor "$OPERATOR" < /run/secrets/previous
+```
+
+For the environment-managed global credential, stop affected workers and coordinate the target `CANDOO_API_KEY` across replicas. Run the command from a one-off CLI with that same target value in its environment, then migrate and start with matching settings. The web console cannot change this credential. Ordinary startup and rotation reject a retired value with `PROVIDER_REACTIVATION_REQUIRED`, so stale replicas cannot silently undo a rotation.
+
 ## Native local testing
 
 Use a private PostgreSQL database and isolated development network. The binary reads exported environment variables. It does not load `.env.app` automatically. Set `DATABASE_URL` to the native database URL. A Compose hostname such as `db` usually cannot be resolved by a native process. The default binary listens on all interfaces at `APP_PORT`. Restrict access with a firewall or an isolated host. A loopback URL in a client command alone does not restrict the server listener.
@@ -148,7 +158,15 @@ The gateway debits at HTTP 202. An explicit provider rejection, pre-transmission
 
 Missing or invalid items retry with jitter from one minute up to 30 minutes. Pending items retry every 15 minutes. A final check is targeted five minutes before the 24-hour retention deadline. See `.env.app.example` for all timing options. After expiry unresolved charges enter review. Use fresh lookup for archive investigation where the provider supports it. A fresh lookup never posts a financial movement. Within retention, `status-recheck` schedules a check without sending again. Conflicting evidence on a settled message requires operator review.
 
-HTTP replicas share PostgreSQL. One advisory-lock holder runs the dispatch, synchronization, inbound and reconciliation loops. Keep worker configuration consistent across replicas. Fresh customer lookups use per-process rate limits, so reserve provider capacity across replicas. Size `MAX_PENDING_JOBS` for the whole delayed queue. At 10 messages per second, 18 hours of waiting alone requires 648,000 jobs.
+HTTP replicas share PostgreSQL. One advisory-lock holder runs the dispatch, synchronization, inbound and reconciliation loops. Keep worker configuration consistent across replicas. Fresh customer lookups use per-process rate limits, so reserve provider capacity across replicas. Size `MAX_PENDING_JOBS` for all submission jobs plus status and reconciliation jobs due now. Provision `MAX_DATABASE_BYTES` separately for delayed checks and retained data. At 10 messages per second, 18 hours of waiting alone requires 648,000 jobs.
+
+### Processing readiness
+
+Gateway migration 009 adds the leader PID and per-queue progress timestamps. Every replica checks the PostgreSQL advisory lock, the matching leader configuration, a heartbeat less than 30 seconds old and a local admission check less than 15 seconds old. A missing leader or stale processing state returns HTTP 503 on `/health`. New submissions close on the next admission check, normally within two seconds. Matching idempotent replays and reads remain available. A deliberate admission pause or capacity limit can yield HTTP 200 with `admission_open=false`.
+
+When an enabled queue has continuously due work, a lack of committed progress triggers a stall after the greater of two minutes and `JOB_LEASE + QUEUE_POLL_INTERVAL + PROVIDER_HTTP_TIMEOUT + 15s`. The leader samples submission and status work separately approximately every six seconds. Leased jobs still count. Disabled and unassigned routes do not start a submission timer. A long provider cooldown can keep due work waiting. Investigate queue ages, configuration, cooldowns and settlement errors before restarting. Keep recovery and settlement running. Readiness recovers automatically once work progresses or clears.
+
+These checks measure aggregate queue processing. A successful reschedule can count as status progress. Monitor individual providers, delivery evidence, the inbound checkpoint and each customer's backlog separately.
 
 Monitor overdue jobs, retention headroom, provider errors, stalled assignments, slow wallet postings, financial reviews and refunds. The leader checks ledger consistency at startup and daily. The CLI exits nonzero and reports affected IDs on discrepancies. Investigate before making corrections. Never delete ledger or idempotency rows.
 
