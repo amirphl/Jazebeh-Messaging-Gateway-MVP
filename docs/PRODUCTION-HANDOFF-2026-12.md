@@ -4,7 +4,9 @@ This records observations supplied during the December 16 deployment session. It
 
 ## December 30 update for the next rollout
 
-Review the [known issues and release checks](KNOWN-ISSUES.md) for current risks, workarounds and acceptance criteria.
+Review the [open high-priority defects](KNOWN-ISSUES.md#high-priority) and [outstanding release checks](KNOWN-ISSUES.md#remaining-release-checks) for the current working tree. H4 concerns wallet refunds, H5 concerns queued SMS validity and H6 concerns admin screen locking. The earlier deployment observations below do not verify these changes.
+
+For the next rollout, include gateway migrations through 009 and, if the console is installed, administration upgrades through 003. Preserve the existing secrets. Follow the [console upgrade procedure](administration.md#upgrading-an-existing-console) and verify [worker readiness and admission](prepaid-operations.md#processing-readiness) separately from provider delivery.
 
 The [1.1 verification record](VERIFICATION.md) covers a separate local environment. This session did not deploy 1.1 to production. Follow the [prepaid upgrade runbook](prepaid-operations.md) before upgrading. Migration 005 requires explicit exclusive assignments even for the environment key. Migration 006 binds the database to the existing provider master key, isolates cooldowns and restores recorded conflicts to manual review. Check sender ownership, pricing and funding before opening admission.
 
