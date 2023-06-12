@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Exercise deployment ordering without contacting a Docker daemon or the network.
 set -euo pipefail
+unset PREBUILT_IMAGE_ID
 umask 077
 cd "$(dirname "$0")/.."
 work=$(mktemp -d /tmp/jazebeh-deploy-test.XXXXXXXX)
@@ -49,6 +50,8 @@ cat > "$work/bin/docker" <<'MOCK'
 set -eu
 echo "$*" >> trace
 case "$*" in
+ 'version --format '*) echo linux/amd64;;
+ 'image inspect --format '*) cat metadata;;
  *' config --format json')
    if [[ -n ${REAL_DOCKER:-} ]]; then exec "$REAL_DOCKER" "$@"; fi
    python3 - <<'PYENV'
@@ -122,3 +125,33 @@ for scenario in disabled running unhealthy; do
   fi
   echo "PASS $scenario"
 done
+
+# Test an offline deployment with the same gateway and console image.
+rm -f "$work/unhealthy"
+touch "$work/active"
+git -C "$work" init -q
+git -C "$work" add Dockerfile compose.yaml deploy
+git -C "$work" -c user.name=test -c user.email=test@example.invalid commit -qm fixture
+revision=$(git -C "$work" rev-parse HEAD)
+image="sha256:$(printf 'ab%.0s' {1..32})"
+: > "$work/trace"
+for metadata in "$image linux/arm64 $revision" "$image linux/amd64 wrong" "wrong linux/amd64 $revision"; do
+  echo "$metadata" > "$work/metadata"
+  if PREBUILT_IMAGE_ID="$image" bash scripts/deploy-production.sh > "$work/report" 2>&1; then exit 1; fi
+  grep -q 'does not match' "$work/report" || { cat "$work/report"; exit 1; }
+done
+echo "$image linux/amd64 $revision" > "$work/metadata"
+for invalid in '' jazebeh-gateway-mvp:local; do
+  if PREBUILT_IMAGE_ID="$invalid" bash scripts/deploy-production.sh > "$work/report" 2>&1; then exit 1; fi
+  grep -q 'Invalid PREBUILT_IMAGE_ID' "$work/report"
+done
+export PREBUILT_IMAGE_ID="$image"
+bash scripts/deploy-production.sh --check > "$work/report" 2>&1 || { cat "$work/report"; exit 1; }
+if grep -Eq '^build |^image tag | stop | up | run |pg_dump' "$work/trace"; then exit 1; fi
+bash scripts/deploy-production.sh > "$work/report" 2>&1 || { cat "$work/report"; exit 1; }
+grep -q "^image tag $image jazebeh-gateway-mvp:local$" "$work/trace"
+grep -q 'app migrate' "$work/trace"
+grep -q 'console admin-check' "$work/trace"
+grep -q 'force-recreate.*console' "$work/trace"
+if grep -q '^build ' "$work/trace" || grep -E ' (run|up) ' "$work/trace" | grep -v -- '--pull never'; then exit 1; fi
+echo 'PASS prebuilt image verification and deployment without registry pulls'
