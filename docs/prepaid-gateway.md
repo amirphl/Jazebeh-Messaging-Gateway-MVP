@@ -62,7 +62,7 @@ The default 18-hour delay allows late deliveries, including a delivery at hour 1
 | `CANDOO_STATUS_PENDING_INTERVAL` | 15m | Repeat interval for pending results after the initial delay |
 | `CANDOO_STATUS_FINAL_MARGIN` | 5m | Target a final opportunity before expiry |
 | `PROVIDER_STATUS_BATCH_MAX` | 100 | Status identifiers per request |
-| `STATUS_WORKERS` | 4 | Concurrent status workers on the leader |
+| `STATUS_WORKERS` | 4 locally, 8 in production | Concurrent status workers on the leader, sharing the configured status request rate |
 | `CANDOO_STATUS_REQUESTS_PER_SECOND` | 0 | Set the contracted positive rate before enabling status checks |
 
 The initial delay plus final margin must be less than retention. The initial retry interval cannot exceed its maximum. The former `VERIFY_AFTER` and `UNKNOWN_REVIEW_AFTER` settings have been superseded. Configuration changes require restart. Existing jobs retain persisted due times and deadlines unless explicitly rescheduled.
