@@ -17,6 +17,7 @@ Optional environment:
   COMPOSE_PROJECT_NAME=jazebeh-messaging-gateway-mvp
   HTTP_PROXY=http://127.0.0.1:12334
   HTTPS_PROXY=http://127.0.0.1:12334
+  PREBUILT_IMAGE_ID=sha256:<64 lowercase hex characters>  Use a verified local release image
   BACKUP_DIR=/srv/Jazebeh-Messaging-Gateway-MVP/backups
   MIN_MEMORY_GIB=10
   MIN_DISK_GIB=20
@@ -24,6 +25,8 @@ Optional environment:
 The script uses only the named project, creates a backup before migration, and
 never runs compose down, deletes volumes, edits Nginx, or touches other projects.
 Proxy values are used only as Docker build arguments.
+For PREBUILT_IMAGE_ID, load the matching revision and platform before --check.
+Keep the same ID for deployment. No registry pulls or builds run in that mode.
 EOF
 }
 
@@ -101,6 +104,26 @@ read -r SEND_ENABLED STATUS_ENABLED INBOUND_ENABLED APP_PORT HAS_ENV_KEY <<<"$EN
 
 "${COMPOSE[@]}" config --quiet
 
+# Require a trusted, full image ID rather than falling back to a possibly stale
+# local tag after a failed build. Never retag anything during --check.
+PULL_ARGS=()
+verify_prebuilt() {
+  local revision platform metadata
+  [[ $PREBUILT_IMAGE_ID =~ ^sha256:[0-9a-f]{64}$ ]] || fail "Invalid PREBUILT_IMAGE_ID"
+  revision=$(git rev-parse --verify HEAD) || fail "A Git checkout is required to verify the release"
+  platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')
+  metadata=$(docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$PREBUILT_IMAGE_ID") ||
+    fail "Load the release image into this Docker daemon first"
+  [[ $metadata == "$PREBUILT_IMAGE_ID $platform $revision" ]] ||
+    fail "Prebuilt image ID, platform or revision does not match this deployment"
+  printf 'Verified local image: %s platform=%s revision=%s\n' "$PREBUILT_IMAGE_ID" "$platform" "$revision"
+}
+if [[ ${PREBUILT_IMAGE_ID+x} ]]; then
+  STEP="Verify the prebuilt release image"
+  verify_prebuilt
+  PULL_ARGS=(--pull never)
+fi
+
 STEP="Check memory, disk, and loopback port"
 memory_kb=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
 docker_root=$(docker info --format '{{.DockerRootDir}}')
@@ -163,24 +186,30 @@ if [[ $own_app_running == true ]]; then
   printf 'Previous gateway image: %s\n' "$(docker inspect -f '{{.Image}}' "$own_app")"
 fi
 
-STEP="Select build-only proxy settings"
-BUILD_HTTP_PROXY=${HTTP_PROXY:-${http_proxy:-}}
-BUILD_HTTPS_PROXY=${HTTPS_PROXY:-${https_proxy:-}}
-if [[ -z $BUILD_HTTP_PROXY && -z $BUILD_HTTPS_PROXY ]]; then
-  if (exec 3<>/dev/tcp/127.0.0.1/12334) 2>/dev/null; then
-    BUILD_HTTP_PROXY='http://127.0.0.1:12334'
-    BUILD_HTTPS_PROXY=$BUILD_HTTP_PROXY
+if [[ ${PREBUILT_IMAGE_ID+x} ]]; then
+  STEP="Select the verified release image without building"
+  verify_prebuilt
+  docker image tag "$PREBUILT_IMAGE_ID" jazebeh-gateway-mvp:local
+else
+  STEP="Select build-only proxy settings"
+  BUILD_HTTP_PROXY=${HTTP_PROXY:-${http_proxy:-}}
+  BUILD_HTTPS_PROXY=${HTTPS_PROXY:-${https_proxy:-}}
+  if [[ -z $BUILD_HTTP_PROXY && -z $BUILD_HTTPS_PROXY ]]; then
+    if (exec 3<>/dev/tcp/127.0.0.1/12334) 2>/dev/null; then
+      BUILD_HTTP_PROXY='http://127.0.0.1:12334'
+      BUILD_HTTPS_PROXY=$BUILD_HTTP_PROXY
+    fi
   fi
-fi
-BUILD_HTTP_PROXY=${BUILD_HTTP_PROXY:-$BUILD_HTTPS_PROXY}
-BUILD_HTTPS_PROXY=${BUILD_HTTPS_PROXY:-$BUILD_HTTP_PROXY}
+  BUILD_HTTP_PROXY=${BUILD_HTTP_PROXY:-$BUILD_HTTPS_PROXY}
+  BUILD_HTTPS_PROXY=${BUILD_HTTPS_PROXY:-$BUILD_HTTP_PROXY}
 
-STEP="Build the application image without changing running services"
-env HTTP_PROXY="$BUILD_HTTP_PROXY" HTTPS_PROXY="$BUILD_HTTPS_PROXY" docker build --network host \
-  --build-arg HTTP_PROXY --build-arg HTTPS_PROXY -t jazebeh-gateway-mvp:local .
+  STEP="Build the application image without changing running services"
+  env HTTP_PROXY="$BUILD_HTTP_PROXY" HTTPS_PROXY="$BUILD_HTTPS_PROXY" docker build --network host \
+    --build-arg HTTP_PROXY --build-arg HTTPS_PROXY -t jazebeh-gateway-mvp:local .
+fi
 
 STEP="Start or verify only this project's database"
-"${COMPOSE[@]}" up -d --no-build --no-recreate db
+"${COMPOSE[@]}" up -d --no-build --no-recreate "${PULL_ARGS[@]}" db
 healthy=false
 for attempt in $(seq 1 60); do
   db_id=$("${COMPOSE[@]}" ps -q db)
@@ -231,15 +260,15 @@ trap - EXIT
 printf 'Backup created: %s\n' "$BACKUP_FILE"
 
 STEP="Apply embedded migrations with the advisory lock"
-"${COMPOSE[@]}" run --rm --no-deps app migrate
+"${COMPOSE[@]}" run --rm --no-deps "${PULL_ARGS[@]}" app migrate
 
 if [[ $HAS_ENV_KEY == true && ( $SEND_ENABLED == true || $STATUS_ENABLED == true || $INBOUND_ENABLED == true ) ]]; then
   STEP="Verify direct provider access"
-  "${COMPOSE[@]}" run --rm --no-deps app admin provider-balance >/dev/null
+  "${COMPOSE[@]}" run --rm --no-deps "${PULL_ARGS[@]}" app admin provider-balance >/dev/null
 fi
 
 STEP="Start or update only this project's application"
-"${COMPOSE[@]}" up -d --no-build --no-deps app
+"${COMPOSE[@]}" up -d --no-build --no-deps "${PULL_ARGS[@]}" app
 healthy=false
 for attempt in $(seq 1 60); do
   if curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$APP_PORT/health" >/dev/null 2>&1; then
@@ -258,7 +287,7 @@ if [[ -n $console_id ]]; then
       'PGPASSWORD="$POSTGRES_PASSWORD" psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < "$migration"
   done
   STEP="Recreate and verify the previously running console"
-  if ! "${COMPOSE[@]}" up -d --wait --wait-timeout 90 --force-recreate --no-deps --no-build console; then
+  if ! "${COMPOSE[@]}" up -d --wait --wait-timeout 90 --force-recreate --no-deps --no-build "${PULL_ARGS[@]}" console; then
     "${COMPOSE[@]}" stop console
     fail "Console failed health checks and was stopped. Gateway is up. Keep the console offline until recovery."
   fi
