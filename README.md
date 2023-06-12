@@ -337,6 +337,8 @@ All message, attempt, status-history, inbound, idempotency and audit records are
 
 ## 8. Production deployment
 
+Using Fish on Ubuntu with the supplied `jazebeh-gateway-mvp:local` image? Follow the [Fish production runbook](docs/production-fish.md) for the gateway upgrade, customer setup, first console enrollment and Nginx configuration.
+
 For an existing production gateway at `60c8bd0` with migrations 001–003, follow the [prepaid and console upgrade runbook](docs/upgrade-from-60c8bd0.md) before deploying. It covers the closed migration, exclusive provider assignments, wallet funding, canary and recovery.
 
 On the Linux production host, use `/srv/Jazebeh-Messaging-Gateway-MVP` or set `PROJECT_DIR` to the checkout. Initialize secrets once with `./scripts/init-env.sh`; it refuses to overwrite existing files. Keep `.env.app` and `.env.db` at mode 600. Set a nonzero `MAX_DATABASE_BYTES` and a queue limit appropriate for the shared disk, including headroom for PostgreSQL WAL, backups, Docker images and other containers. Set Candoo credentials and confirmed rates before enabling provider jobs. Set `TRUSTED_PROXY_CIDRS` to the observed Nginx peer when available; an empty value rate-limits by socket peer. Provider sending and inbound synchronization each require an additional explicit confirmation when enabled.
