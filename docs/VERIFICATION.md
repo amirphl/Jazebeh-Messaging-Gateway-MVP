@@ -74,6 +74,19 @@ These earlier results describe the original build environment. Repeat image, vul
 
 The supplied Candoo API document establishes the documented send/status paths, status codes, limits and inbound API, but does not show a complete delivery-status response example, exact archive-by-customerId path, guaranteed provider idempotency, inbound filter ordering or confirmed timestamp timezone. The mock tests are evidence of adapter logic only, not a provider conformance certificate. Before enabling live sending, use the actual Candoo sandbox to validate the response shape, active/archived status IDs and date, rate limits, credentials, sender numbers and inbound paging/timezone. Do not guess missing provider contracts. The app deliberately refuses to construct an archive-by-customerId URL until an operator supplies a confirmed pattern.
 
+## Production profile comparison
+
+On December 30, 2026 a local comparison exercised [the single-gateway profile](../deploy/production.yaml) with disposable PostgreSQL 18.7 databases on temporary memory-backed storage and a loopback-only gateway. Each run submitted 100 prepaid batches of 100 short messages to one funded customer over five seconds. The offered rate was 2,000 messages per second. Outbound dispatch was disabled. Separately, 12,000 historical status jobs became due about half a second into the run. A local mock returned delivered after 250 ms per lookup with a test-only limit of 100 requests per second and batches of up to 100 IDs.
+
+| Pool maximum / status workers | Accepted batches per run | Acceptance p95 in two runs | Elapsed from load start until all checks cleared |
+|---|---|---|---|
+| 40 / 4 | 100 of 100 | 12.8 ms, 15.5 ms | 10.55 s, 10.57 s |
+| 56 / 8 | 100 of 100 | 13.9 ms, 13.3 ms | 5.87 s, 5.95 s |
+
+Both profiles passed the final health and wallet reconciliation checks. An earlier unpaced stress run produced many unsuccessful requests on both profiles. It did not capture individual HTTP codes. Keep ingress limits enabled and monitor 429 and 503 separately.
+
+The measured improvement was in processing delayed status checks. The experiment did not isolate the effect of pool size or saturate the new pool. It excluded live sends, large bodies, report scans, Nginx, production disk latency and a full retention window. Repeat with representative traffic on an isolated staging host. Monitor pool waits, oldest due jobs by provider, RSS, WAL growth and upstream throttling before increasing limits.
+
 ## Release checklist
 
 Review [H4–H6](KNOWN-ISSUES.md#high-priority) for the capabilities being enabled. Verify the [admin release gates](administration.md#remaining-limitations-and-release-gates) before exposing the console. Record the revision and results from staging, including any unresolved limitations.
