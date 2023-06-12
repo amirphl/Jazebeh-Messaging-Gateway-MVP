@@ -36,13 +36,8 @@ services:
     networks: [backend]
 
   app:
-    # build:
-    #   context: .
-    #   network: host
-    #   args:
-    #     HTTP_PROXY: ${HTTP_PROXY:-}
-    #     HTTPS_PROXY: ${HTTPS_PROXY:-}
     image: jazebeh-gateway-mvp:local
+    pull_policy: never
     env_file: .env.app
     ports: ['127.0.0.1:8080:8080']
     depends_on:

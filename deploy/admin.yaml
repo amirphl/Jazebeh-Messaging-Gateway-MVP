@@ -1,6 +1,7 @@
 services:
   console:
     image: jazebeh-gateway-mvp:local
+    pull_policy: never
     command: [admin-serve]
     env_file: .env.admin
     environment:

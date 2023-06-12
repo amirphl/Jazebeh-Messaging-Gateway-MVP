@@ -10,7 +10,7 @@ if [[ ${CHECK_REAL_COMPOSE:-0} == 1 ]]; then export REAL_DOCKER=$(command -v doc
 export PATH="$work/bin:$PATH" PROJECT_DIR="$work" COMPOSE_PROJECT_NAME="test-${work##*.}"
 COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME,,}
 mkdir -p "$work/bin" "$work/deploy/admin-migrations"
-touch "$work"/{Dockerfile,go.mod,go.sum,deploy/admin-migrations/002_access.sql,deploy/admin-migrations/003_totp_key.sql}
+touch "$work"/{deploy/admin-migrations/002_access.sql,deploy/admin-migrations/003_totp_key.sql}
 cp compose.yaml "$work/"
 cp deploy/{production,admin}.yaml "$work/deploy/"
 cat > "$work/.env.db" <<'ENV'
@@ -51,7 +51,11 @@ set -eu
 echo "$*" >> trace
 case "$*" in
  'version --format '*) echo linux/amd64;;
+ 'image inspect --format {{.Id}} jazebeh-gateway-mvp:local')
+   if [[ -f changed ]]; then echo changed; else cut -d' ' -f1 local-image; fi;;
+ 'image inspect --format '*" jazebeh-gateway-mvp:local") cat local-image;;
  'image inspect --format '*) cat metadata;;
+ 'image tag '*) echo "$3 linux/amd64" > local-image;;
  *' config --format json')
    if [[ -n ${REAL_DOCKER:-} ]]; then exec "$REAL_DOCKER" "$@"; fi
    python3 - <<'PYENV'
@@ -83,8 +87,24 @@ MOCK
 printf '#!/bin/sh\nexit 0\n' > "$work/bin/curl"
 cp "$work/bin/curl" "$work/bin/ss"
 chmod 700 "$work/bin/"*
-export HTTP_PROXY=http://example.invalid MIN_MEMORY_GIB=1 MIN_DISK_GIB=1 CONFIRM_PRODUCTION=DEPLOY_JAZEBEH
+export MIN_MEMORY_GIB=1 MIN_DISK_GIB=1 CONFIRM_PRODUCTION=DEPLOY_JAZEBEH
 touch "$work/active"
+# The normal deployment must work with a plain local tag, no Git checkout,
+# revision label, Dockerfile or Go module files.
+for arg in --check ''; do
+  if bash scripts/deploy-production.sh ${arg:+"$arg"} > "$work/report" 2>&1; then exit 1; fi
+  grep -q 'Missing local image jazebeh-gateway-mvp:local' "$work/report"
+done
+echo 'test-image linux/arm64' > "$work/local-image"
+if bash scripts/deploy-production.sh --check > "$work/report" 2>&1; then exit 1; fi
+grep -q 'must match Docker platform' "$work/report"
+echo 'test-image linux/amd64' > "$work/local-image"
+touch "$work/changed"
+if bash scripts/deploy-production.sh > "$work/report" 2>&1; then exit 1; fi
+grep -q 'changed during deployment' "$work/report"
+rm "$work/changed"
+if grep -Eq '^build |^pull |^image tag | stop | up | run |pg_dump' "$work/trace"; then exit 1; fi
+echo 'PASS missing, incompatible or replaced local image rejected before service changes'
 bash scripts/deploy-production.sh --check > "$work/report" 2>&1 || { cat "$work/report"; exit 1; }
 for invalid in ADMIN_PREFIX=short ADMIN_PROXY_IP=invalid ADMIN_PROXY_IP=0.0.0.0 ADMIN_AUTH_KEY=test \
   ADMIN_TOTP_KEY=wrong ADMIN_SMS_SENDER=123 ADMIN_IDLE=59s ADMIN_LIFETIME=25h ADMIN_LIFETIME=1m \
@@ -123,14 +143,19 @@ for scenario in disabled running unhealthy; do
     awk '/console admin-check/{check=NR} /stop console/ && !stop{stop=NR} /stop app/{app=NR} /pg_dump/{backup=NR} /app migrate/{mig=NR} /psql -X/{panel=NR} /force-recreate/{up=NR}
          END {exit !(check && check<stop && stop<app && app<backup && backup<mig && mig<panel && panel<up)}' "$work/trace"
   fi
-  echo "PASS $scenario"
+  grep -q 'image inspect .*jazebeh-gateway-mvp:local' "$work/trace"
+  grep -q 'app migrate' "$work/trace"
+  if grep -Eq '^build |^pull |^image tag | compose build ' "$work/trace"; then exit 1; fi
+  if grep -E ' (run|up) ' "$work/trace" | grep -v -- '--pull never'; then exit 1; fi
+  if grep ' up ' "$work/trace" | grep -v -- '--no-build'; then exit 1; fi
+  echo "PASS $scenario with the supplied local image"
 done
 
 # Test an offline deployment with the same gateway and console image.
 rm -f "$work/unhealthy"
 touch "$work/active"
 git -C "$work" init -q
-git -C "$work" add Dockerfile compose.yaml deploy
+git -C "$work" add compose.yaml deploy
 git -C "$work" -c user.name=test -c user.email=test@example.invalid commit -qm fixture
 revision=$(git -C "$work" rev-parse HEAD)
 image="sha256:$(printf 'ab%.0s' {1..32})"

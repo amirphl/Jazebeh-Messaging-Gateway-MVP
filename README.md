@@ -25,18 +25,16 @@ Customers -- HTTPS / X-API-Key --> your existing Nginx
 
 ## 1. Start locally or on your server
 
-Requirements: Docker Engine with Docker Compose v2, OpenSSL, adequate SSD space, internet access for initial image/module downloads. For native development: Go 1.27, PostgreSQL, Python 3 and the development dependencies in `scripts/requirements-dev.txt`.
+Install Docker Engine with Docker Compose v2 and OpenSSL. Provide adequate SSD space and load the gateway and PostgreSQL images into the local Docker daemon. For native development: Go 1.27, PostgreSQL, Python 3 and the development dependencies in `scripts/requirements-dev.txt`.
 
 ```sh
 ./scripts/init-env.sh
-docker compose up -d --build
+docker compose up -d --no-build --pull never
 docker compose ps
 docker compose logs -f app
 ```
 
-`init-env.sh` creates two mode-600 secret files without overwriting existing ones. PostgreSQL initializes a separate, non-superuser `jazebeh_app` database owner and a bootstrap/backup administrator. The app applies numbered embedded SQL migrations under a PostgreSQL advisory lock at startup. The database is on a named volume and has no published host port. App port 8080 is published only on host loopback. `docker compose down` preserves the data volume; **never run `docker compose down -v` on production data**. The first dependency-enabled build downloads modules and builds the pinned Swagger assets; see `docs/VERIFICATION.md` for checksums and verification limitations.
-
-To use a loopback HTTP proxy for the image build only, run `env HTTP_PROXY=http://127.0.0.1:12334 HTTPS_PROXY=http://127.0.0.1:12334 docker compose build`, then start with `docker compose up -d --no-build`. Compose passes these as build arguments only; they are not added to the app runtime environment.
+`init-env.sh` creates two mode-600 secret files without overwriting existing ones. PostgreSQL initializes a separate, non-superuser `jazebeh_app` database owner and a bootstrap/backup administrator. The app applies numbered embedded SQL migrations under a PostgreSQL advisory lock at startup. The database is on a named volume and has no published host port. App port 8080 is published only on host loopback. `docker compose down` preserves the data volume; **never run `docker compose down -v` on production data**.
 
 ```sh
 curl -fsS http://127.0.0.1:8080/health
@@ -333,7 +331,7 @@ For a local mock provider, run `go run ./cmd/mock-candoo` (default loopback `180
 docker compose logs --tail 200 app
 ```
 
-`backup.sh` produces a custom-format PostgreSQL dump plus SHA-256 checksum. Encrypt and copy it off-host together with separately protected `.env.app`/`.env.db` and configuration. Practice restoring to a **separate disposable database** with `pg_restore --exit-on-error --no-owner` under the appropriate database role; do not overwrite production to test restore. Ensure the provider correlation sequence and all idempotency/queue records survive. For upgrades, retain the named volume, take a backup, build the new image and coordinate the gateway and any running console with the deployment script. No blue-green deployment or staging stack is included. `docker compose stats` or `docker stats --no-stream` and PostgreSQL volume size checks are manual capacity tools; no monitoring services are installed.
+`backup.sh` produces a custom-format PostgreSQL dump plus SHA-256 checksum. Encrypt and copy it off-host together with separately protected `.env.app`/`.env.db` and configuration. Practice restoring to a **separate disposable database** with `pg_restore --exit-on-error --no-owner` under the appropriate database role; do not overwrite production to test restore. Ensure the provider correlation sequence and all idempotency/queue records survive. For upgrades, retain the named volume, take a backup, verify the supplied local image and coordinate the gateway and any running console with the deployment script. No blue-green deployment or staging stack is included. `docker compose stats` or `docker stats --no-stream` and PostgreSQL volume size checks are manual capacity tools; no monitoring services are installed.
 
 All message, attempt, status-history, inbound, idempotency and audit records are retained; completed queue entries alone are removed. Schedule disk checks and expand storage. Candoo's archived status endpoint is separate from application data archival (application archiving is deferred). Keep sending disabled or set `ADMISSION_CLOSED=true` if the safe database size is reached; never prune customer data without a verified archive plan.
 
@@ -343,7 +341,9 @@ For an existing production gateway at `60c8bd0` with migrations 001–003, follo
 
 On the Linux production host, use `/srv/Jazebeh-Messaging-Gateway-MVP` or set `PROJECT_DIR` to the checkout. Initialize secrets once with `./scripts/init-env.sh`; it refuses to overwrite existing files. Keep `.env.app` and `.env.db` at mode 600. Set a nonzero `MAX_DATABASE_BYTES` and a queue limit appropriate for the shared disk, including headroom for PostgreSQL WAL, backups, Docker images and other containers. Set Candoo credentials and confirmed rates before enabling provider jobs. Set `TRUSTED_PROXY_CIDRS` to the observed Nginx peer when available; an empty value rate-limits by socket peer. Provider sending and inbound synchronization each require an additional explicit confirmation when enabled.
 
-Run the read-only preflight first:
+The gateway and console use the supplied **`jazebeh-gateway-mvp:local`** image. The deployment script never builds or pulls images. Keep the configured PostgreSQL image available locally as well. Leave `PREBUILT_IMAGE_ID` unset for the normal local tag workflow. A source checkout update alone does not update the image or its embedded migrations.
+
+Run the read-only preflight and compare the reported image ID with the intended release before proceeding.
 
 ```sh
 cd /srv/Jazebeh-Messaging-Gateway-MVP
@@ -358,7 +358,7 @@ CONFIRM_PRODUCTION=DEPLOY_JAZEBEH bash scripts/deploy-production.sh
 # Add CONFIRM_INBOUND=YES if CANDOO_INBOUND_ENABLED=true.
 ```
 
-The script serializes deployments for the Compose project, checks memory, Docker and backup filesystem space, builds the image, and starts the database without recreating an existing container. For a running console it validates the resolved settings and runs the new image’s read-only `admin-check` before stopping either service. It stops any running console before stopping the gateway, takes a checksummed backup, applies gateway migrations, checks the provider if enabled and waits for gateway health. If the console was running, it then applies privileged console upgrades, recreates the console and checks its health. A stopped or absent console stays offline. See [console release and recovery](docs/administration.md#upgrading-an-existing-console). Expect an interruption during upgrades. A failure after the app stops can leave it stopped; inspect the reported step and backup before retrying. It never runs `compose down`, deletes volumes, edits Nginx, or intentionally changes other projects. `--check` does not run a deployment. Use the same project name for custom deployments by exporting `COMPOSE_PROJECT_NAME` before operational commands. Changing PostgreSQL configuration or image requires a separate planned database restart; this script deliberately does not recreate an existing database container.
+The script serializes deployments for the Compose project, checks the local image, memory and free space on the Docker and backup filesystems, then starts the database without recreating an existing container. For a running console it validates the resolved settings and runs the new image’s read-only `admin-check` before stopping either service. It stops any running console before stopping the gateway, takes a checksummed backup, applies gateway migrations, checks the provider if enabled and waits for gateway health. If the console was running, it then applies privileged console upgrades, recreates the console and checks its health. A stopped or absent console stays offline. See [console release and recovery](docs/administration.md#upgrading-an-existing-console). Expect an interruption during upgrades. A failure after the app stops can leave it stopped; inspect the reported step and backup before retrying. It never runs `compose down`, deletes volumes, edits Nginx, or intentionally changes other projects. `--check` does not run a deployment. Use the same project name for custom deployments by exporting `COMPOSE_PROJECT_NAME` before operational commands. Changing PostgreSQL configuration or image requires a separate planned database restart; this script deliberately does not recreate an existing database container.
 
 Use the [production settings](#5-runtime-and-performance) via the deployment script. A plain `docker compose up` omits the production overrides. Preserve the contracted provider rates and set a host-specific database size limit in `.env.app`. Compose limits PostgreSQL to 8 GiB and the app to 2 GiB; these are limits rather than reserved memory or CPU. The initial preflight requires 10 GiB available RAM; when this project's database is already running it requires 2 GiB available, because existing database usage is already reflected in that measurement. It requires 20 GiB free on each checked filesystem by default. These checks are snapshots, not guarantees against later disk or memory exhaustion; monitor host and container usage, retained backups, and PostgreSQL WAL. Provider rates must come from the Candoo contract.
 
@@ -366,41 +366,9 @@ The app is published only at `http://127.0.0.1:8080`; configure the existing Ngi
 
 ### Deploying when Docker Hub is unavailable
 
-If the build reports a certificate for an unrelated domain, keep TLS verification enabled. Check the registry DNS, routing, firewall and [Docker daemon proxy](https://docs.docker.com/engine/daemon/proxy/) with the host operator. Build arguments only help commands inside the build. The Dockerfile uses BuildKit's built-in frontend, but uncached base images still require a working registry connection. The build runs before service shutdown, backup and migration. Check the running gateway with `curl --noproxy '*' -fsS http://127.0.0.1:8080/health`.
+Use the normal deployment commands above when the image is already tagged `jazebeh-gateway-mvp:local`. Check the image on the target Docker daemon with `docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' jazebeh-gateway-mvp:local`. No source revision label is required. Avoid changing the tag during deployment.
 
-For an existing installation with the database image already on the host, build on a trusted machine with working registry access. Get the target platform on production with `docker version --format '{{.Server.Os}}/{{.Server.Arch}}'`. Use a clean checkout of the exact reviewed release. Run the following in Bash on the builder, substituting the actual target platform. Keep archives outside the build context.
-
-```bash
-(
-  set -euo pipefail
-  umask 077
-  revision=$(git rev-parse HEAD)
-  platform=linux/amd64
-  out=$(mktemp -d)
-  image="jazebeh-gateway-mvp:$revision"
-  git archive "$revision" | docker build --platform "$platform" --provenance=false \
-    --label "org.opencontainers.image.revision=$revision" --build-arg HTTP_PROXY --build-arg HTTPS_PROXY \
-    -t "$image" -
-  docker image inspect --format '{{.Id}}' "$image"
-  docker image save "$image" | gzip > "$out/gateway.tar.gz"
-  cd "$out"
-  sha256sum gateway.tar.gz
-  pwd
-)
-```
-
-Record the full image ID and archive checksum from the trusted builder. Transfer the archive over an authenticated channel to a private directory on production. Verify the checksum against the original before loading. Run these commands from the matching production checkout.
-
-```bash
-read -r -p 'Archive path: ' archive
-read -r -p 'Trusted SHA-256 checksum: ' checksum
-printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c - && docker image load -i "$archive"
-read -r -p 'Trusted image ID including sha256: ' PREBUILT_IMAGE_ID
-export PREBUILT_IMAGE_ID
-bash scripts/deploy-production.sh --check
-```
-
-Stop on any error. Keep `PREBUILT_IMAGE_ID` exported for the normal confirmed deployment command and any second deployment of the same revision. The script checks the local image ID, platform and revision label before tagging the candidate. It disables image pulls and preserves backups, migration, health checks and provider confirmations. The revision label is metadata. Trust the builder and verify the ID independently. Unset the variable to resume regular builds. Never substitute the previous gateway image ID for the new release.
+For an optional release archive with a trusted image ID and an `org.opencontainers.image.revision` label, verify its checksum independently before loading it with `docker image load -i gateway.tar.gz`. Export `PREBUILT_IMAGE_ID` with the full trusted `sha256:…` ID for preflight and deployment. This mode checks the platform and revision against Git HEAD, then assigns the local tag during confirmed deployment. Run `unset PREBUILT_IMAGE_ID` to return to the existing local tag.
 
 ### Production canary
 

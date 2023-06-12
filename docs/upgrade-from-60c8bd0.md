@@ -97,7 +97,7 @@ chmod 600 .env.app .env.db
 bash scripts/deploy-production.sh --check
 ```
 
-Require `PREFLIGHT PASS`, the correct project and `send=false`. The check validates host resources and configuration. It does not migrate or test provider access. File edits leave the running old gateway unchanged.
+Require `PREFLIGHT PASS`, the correct project and `send=false`. Confirm that the reported ID for `jazebeh-gateway-mvp:local` matches the tested release. Updating the checkout alone leaves the old image and its embedded migrations unchanged. The check validates host resources and configuration. It does not migrate or test provider access. File edits leave the running old gateway unchanged.
 
 ## 3. Migrate during maintenance
 
@@ -107,7 +107,7 @@ Pause client submissions and block public send requests at the existing ingress,
 CONFIRM_PRODUCTION=DEPLOY_JAZEBEH bash scripts/deploy-production.sh
 ```
 
-The script builds the image, stops the app, takes another checksummed database dump, applies embedded migrations 004–009, checks provider balance when enabled and waits for gateway health. No intermediate release or manual gateway SQL is needed. Record the printed backup path, verify its checksum and protect the dump off-host. If the script fails, go to recovery below.
+The script checks the supplied local image, stops the app, takes another checksummed database dump, applies embedded migrations 004–009, checks provider balance when enabled and waits for gateway health. No intermediate release or manual gateway SQL is needed. Record the printed backup path, verify its checksum and protect the dump off-host. If the script fails, go to recovery below.
 
 ```bash
 gateway_compose ps
