@@ -1,12 +1,16 @@
 services:
   app:
     environment:
-      DB_POOL_MAX: "40"
+      # Single gateway, 80 PostgreSQL slots. Leave 18 after the separate
+      # worker session and the optional five-connection console pool.
+      DB_POOL_MAX: "56"
       DB_POOL_MIN: "8"
+      # Fiber may buffer an 8 MiB body before the 32-handler send limit.
       HTTP_CONCURRENCY: "64"
       REPORT_CONCURRENCY: "4"
       SUBMIT_WORKERS: "16"
-      STATUS_WORKERS: "4"
+      # Overlap slow status requests without increasing the provider rate.
+      STATUS_WORKERS: "8"
       PROVIDER_BATCH_MAX: "100"
       PROVIDER_STATUS_BATCH_MAX: "100"
       PUBLIC_BATCH_MAX: "1000"
