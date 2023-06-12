@@ -260,9 +260,9 @@ The provider rate limit is independent of ingress. Send batches are at most 100 
 
 The design uses durable PostgreSQL commits, unique tenant/idempotency and client-message constraints, `pgxpool`, binary COPY for message and queue inserts in a single transaction, a batched SQL claim/attempt-recording operation, `FOR UPDATE SKIP LOCKED`, bounded worker goroutines, a reused HTTP client, short transactions, keyset report pagination and a report concurrency cap. Authentication hashes high-entropy keys with HMAC-SHA256 and the server pepper; rotate by issuing a new key and revoking the old one. Keep the pepper stable and back it up separately. No plaintext API keys or SMS body content is logged.
 
-Initial values for your 12 GB RAM / 24+ core server:
+The [production Compose profile](deploy/production.yaml) targets one gateway on the documented 12 GB RAM / 24+ core server. Its environment entries take precedence over the same names in `.env.app`.
 
-| Resource | Default |
+| Resource | Production setting |
 |---|---:|
 | PostgreSQL container memory limit | 8 GiB |
 | Application memory limit | 2 GiB |
@@ -270,16 +270,18 @@ Initial values for your 12 GB RAM / 24+ core server:
 | PostgreSQL shared_buffers | 2 GiB |
 | PostgreSQL effective_cache_size | 5 GiB (planner hint) |
 | PostgreSQL max_connections | 80 |
-| pgxpool maximum/minimum | 40 / 8 |
-| Submit/status workers | 16 / 4 |
+| pgxpool maximum/minimum | 56 / 8 |
+| Submit/status workers | 16 / 8 |
 | Concurrent large acceptance handlers / reports | 32 / 4 |
 | Fiber max concurrent connections | 64 (configurable) |
 | Customer / provider batch max | 1,000 / 100 |
 | Queue polling interval | 100 ms |
-| Verify-after window | 60 minutes (15–120 configurable) |
+| Initial status delay / retention | 18 hours / 24 hours |
 | Go soft memory target | 1400 MiB |
 
-CPU is not hard-pinned. Raise concurrency or pool size only after measurement. At low traffic, the queue polling interval is the batching window; it is configurable. An advisory lock elects one worker leader. All HTTP replicas can accept requests. Ingress and fresh lookup limits are local to each process. The initial throughput goal is 2,000 accepted messages/second for batches; no guarantee is claimed without real benchmarks.
+The gateway pool can serve 32 simultaneous submission handlers with up to 24 more connections for workers, reads, reports and maintenance. These slots are shared. The separate leader session and optional console pool bring the planned maximum to 62 of 80 connections. Leave the remainder for PostgreSQL reserved slots, operators, migrations and monitoring. Recalculate this budget before adding replicas. Keep HTTP concurrency bounded because Fiber can buffer 8 MiB per connection before the submission handler limit applies.
+
+Eight status workers can overlap slow provider calls. They share the configured request rate. Check the [local comparison](docs/VERIFICATION.md#production-profile-comparison) and validate the profile using representative traffic and storage before increasing concurrency. CPU is not hard-pinned. At low traffic, the queue polling interval is the batching window; it is configurable. An advisory lock elects one worker leader. All HTTP replicas can accept requests. Ingress and fresh lookup limits are local to each process. The initial throughput goal is 2,000 accepted messages/second for batches; no guarantee is claimed without real benchmarks.
 
 Gateway migration 009 adds [shared processing readiness](docs/prepaid-operations.md#processing-readiness). Leader loss or stalled submission or status processing makes `/health` return 503 and closes new admission. `MAX_PENDING_JOBS` counts submissions and due checks. Future checks count toward `MAX_DATABASE_BYTES`. The queue high-water check is periodic, not a transactional hard quota; it can overshoot briefly by concurrent accepts. Set `MAX_PENDING_JOBS` and `MAX_DATABASE_BYTES` to keep safe headroom. Admission closure rejects new messages with 503 but permits idempotent replays. The physical disk/WAL budget remains an operator responsibility. Do not disable PostgreSQL `fsync`, `synchronous_commit` or full-page writes to improve benchmark scores.
 
@@ -358,9 +360,47 @@ CONFIRM_PRODUCTION=DEPLOY_JAZEBEH bash scripts/deploy-production.sh
 
 The script serializes deployments for the Compose project, checks memory, Docker and backup filesystem space, builds the image, and starts the database without recreating an existing container. For a running console it validates the resolved settings and runs the new image’s read-only `admin-check` before stopping either service. It stops any running console before stopping the gateway, takes a checksummed backup, applies gateway migrations, checks the provider if enabled and waits for gateway health. If the console was running, it then applies privileged console upgrades, recreates the console and checks its health. A stopped or absent console stays offline. See [console release and recovery](docs/administration.md#upgrading-an-existing-console). Expect an interruption during upgrades. A failure after the app stops can leave it stopped; inspect the reported step and backup before retrying. It never runs `compose down`, deletes volumes, edits Nginx, or intentionally changes other projects. `--check` does not run a deployment. Use the same project name for custom deployments by exporting `COMPOSE_PROJECT_NAME` before operational commands. Changing PostgreSQL configuration or image requires a separate planned database restart; this script deliberately does not recreate an existing database container.
 
-`deploy/production.yaml` sets the application profile: pool 40/8, 16 submit workers, four status/report workers, 64 HTTP connections, provider batches of 100, and a 1400 MiB Go memory target. Compose limits PostgreSQL to 8 GiB and the app to 2 GiB; these are limits rather than reserved memory or CPU. The initial preflight requires 10 GiB available RAM; when this project's database is already running it requires 2 GiB available, because existing database usage is already reflected in that measurement. It requires 20 GiB free on each checked filesystem by default. These checks are snapshots, not guarantees against later disk or memory exhaustion; monitor host and container usage, retained backups, and PostgreSQL WAL. Provider rates must come from the Candoo contract.
+Use the [production settings](#5-runtime-and-performance) via the deployment script. A plain `docker compose up` omits the production overrides. Preserve the contracted provider rates and set a host-specific database size limit in `.env.app`. Compose limits PostgreSQL to 8 GiB and the app to 2 GiB; these are limits rather than reserved memory or CPU. The initial preflight requires 10 GiB available RAM; when this project's database is already running it requires 2 GiB available, because existing database usage is already reflected in that measurement. It requires 20 GiB free on each checked filesystem by default. These checks are snapshots, not guarantees against later disk or memory exhaustion; monitor host and container usage, retained backups, and PostgreSQL WAL. Provider rates must come from the Candoo contract.
 
 The app is published only at `http://127.0.0.1:8080`; configure the existing Nginx to proxy to that loopback upstream. No Nginx configuration is changed by the script. For an initial deployment, keep provider features disabled and verify provider behavior in the sandbox before a real canary. Re-run the deployment script with the relevant confirmation after changing `.env.app`. A local backup is not disaster recovery: copy encrypted backups and separately protected secrets off-host, and test restoration on a separate database.
+
+### Deploying when Docker Hub is unavailable
+
+If the build reports a certificate for an unrelated domain, keep TLS verification enabled. Check the registry DNS, routing, firewall and [Docker daemon proxy](https://docs.docker.com/engine/daemon/proxy/) with the host operator. Build arguments only help commands inside the build. The Dockerfile uses BuildKit's built-in frontend, but uncached base images still require a working registry connection. The build runs before service shutdown, backup and migration. Check the running gateway with `curl --noproxy '*' -fsS http://127.0.0.1:8080/health`.
+
+For an existing installation with the database image already on the host, build on a trusted machine with working registry access. Get the target platform on production with `docker version --format '{{.Server.Os}}/{{.Server.Arch}}'`. Use a clean checkout of the exact reviewed release. Run the following in Bash on the builder, substituting the actual target platform. Keep archives outside the build context.
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  revision=$(git rev-parse HEAD)
+  platform=linux/amd64
+  out=$(mktemp -d)
+  image="jazebeh-gateway-mvp:$revision"
+  git archive "$revision" | docker build --platform "$platform" --provenance=false \
+    --label "org.opencontainers.image.revision=$revision" --build-arg HTTP_PROXY --build-arg HTTPS_PROXY \
+    -t "$image" -
+  docker image inspect --format '{{.Id}}' "$image"
+  docker image save "$image" | gzip > "$out/gateway.tar.gz"
+  cd "$out"
+  sha256sum gateway.tar.gz
+  pwd
+)
+```
+
+Record the full image ID and archive checksum from the trusted builder. Transfer the archive over an authenticated channel to a private directory on production. Verify the checksum against the original before loading. Run these commands from the matching production checkout.
+
+```bash
+read -r -p 'Archive path: ' archive
+read -r -p 'Trusted SHA-256 checksum: ' checksum
+printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c - && docker image load -i "$archive"
+read -r -p 'Trusted image ID including sha256: ' PREBUILT_IMAGE_ID
+export PREBUILT_IMAGE_ID
+bash scripts/deploy-production.sh --check
+```
+
+Stop on any error. Keep `PREBUILT_IMAGE_ID` exported for the normal confirmed deployment command and any second deployment of the same revision. The script checks the local image ID, platform and revision label before tagging the candidate. It disables image pulls and preserves backups, migration, health checks and provider confirmations. The revision label is metadata. Trust the builder and verify the ID independently. Unset the variable to resume regular builds. Never substitute the previous gateway image ID for the new release.
 
 ### Production canary
 
