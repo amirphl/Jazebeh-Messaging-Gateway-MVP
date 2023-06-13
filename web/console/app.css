@@ -1,39 +1,164 @@
-:root{font:15px/1.65 system-ui,Tahoma,sans-serif;color:#142942;background:#f4f7fb;--teal:#086c65}
-*{box-sizing:border-box}
-body,h1{margin:0}
-header,main,.tools,.filters{display:flex;gap:.65rem}
-header{background:#10263e;color:white;justify-content:space-between;align-items:center;padding:1rem 4%}
-strong{font-size:1.35rem;direction:ltr}
-strong span{color:#69dcc0}
-button,input,select{font:inherit;border:1px solid #cad6e1;background:white;color:inherit;padding:.48rem .85rem;border-radius:.5rem;max-width:100%}
-button{cursor:pointer;color:#143653;font-weight:550}
-button:hover,.selected{background:#def4ef;color:#07554e}
-.primary{background:var(--teal);color:white}
-.primary:hover{background:#10524d;color:white}
-main{max-width:1680px;margin:auto;padding:2rem 4%;gap:2rem}
-nav{flex:0 0 205px}
-nav button,small{display:block;width:100%;text-align:start;background:none;border:none}
-small{color:var(--teal);padding:.6rem;font-weight:bold}
-section{min-width:0;flex:1}
-.login,dialog,.scroll{background:white;border:1px solid #dfe7ef;border-radius:1rem;box-shadow:0 8px 36px #152c4308;padding:1.5rem}
-.login,dialog{max-width:420px;width:100%;margin:4vh auto}
-dialog{margin:auto;max-height:90vh;color:inherit}
-dialog::backdrop{background:#10263e80}
-label,output,img,audio{display:block;margin:1rem 0}
-label input,audio{display:block;width:100%;margin-top:.25rem}
-img{max-width:100%;margin:auto}
-form button{margin-inline-end:.4rem}
-h1{font-size:1.65rem}
-.tools,.filters{flex-wrap:wrap;margin:1rem 0}
-.scroll{overflow:auto;max-height:65vh;padding:0;margin-bottom:1rem}
-.scroll p{padding:1rem}
-table{width:100%;border-collapse:collapse;font-size:.92rem;white-space:nowrap}
-th,td{text-align:start;padding:.8rem;border-bottom:1px solid #e8edf2}
-th{background:#e8eff6;position:sticky;top:0;text-transform:capitalize}
-tr:hover{background:#f4faf9}
-pre,output,#status{white-space:pre-wrap;overflow-wrap:anywhere}
-#status,output{color:#92350e}
-#status:empty{margin:0}
-[aria-busy=true] button{pointer-events:none;opacity:.65}
-@media(max-width:760px){main{display:block;padding:1rem}nav{white-space:nowrap;overflow:auto;margin-bottom:1rem}nav button,small{display:inline-block;width:auto}.filters input{width:100%}.login{margin-top:1rem}dialog{width:94%}}
-textarea{display:block;width:100%;margin-top:.25rem;font:inherit;border:1px solid #cad6e1;border-radius:.5rem;padding:.5rem}
+@font-face {
+  font-family: Vazir;
+  src: url("fonts/Vazir.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: Vazir;
+  src: url("fonts/Vazir-Medium.woff2") format("woff2");
+  font-weight: 500;
+  font-display: swap;
+}
+@font-face {
+  font-family: Vazir;
+  src: url("fonts/Vazir-Bold.woff2") format("woff2");
+  font-weight: 700;
+  font-display: swap;
+}
+
+:root {
+  font: 15px/1.65 system-ui, sans-serif;
+  color: #172e36;
+  background: #f3f6f6;
+  --accent: #11675a;
+  --line: #d2dedb;
+  --muted: #52686c;
+  --shadow: 0 6px 22px rgb(24 52 49 / 6%);
+}
+html[lang="fa"], #lang[lang="fa"] { font-family: Vazir, Tahoma, sans-serif }
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body, h1, h2 { margin: 0 }
+header {
+  background: #fff;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: .75rem clamp(1rem, 4vw, 4rem);
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: .65rem;
+  font: 700 1.4rem/1 system-ui, sans-serif;
+  letter-spacing: -.045em;
+}
+.brand-mark {
+  display: grid;
+  place-items: center;
+  color: white;
+  background: var(--accent);
+  width: 2.15rem;
+  height: 2.15rem;
+  border-radius: .7rem .7rem .25rem .7rem;
+}
+button, input, select, textarea {
+  max-width: 100%;
+  color: inherit;
+  font: inherit;
+  border: 1px solid #b9cbc6;
+  border-radius: .55rem;
+  background: white;
+  padding: .48rem .8rem;
+}
+button { cursor: pointer; font-weight: 500 }
+button:hover { background: #edf6f2; border-color: #73a292 }
+:focus-visible { outline: 3px solid #32978c; outline-offset: 2px }
+#lang[lang="en"] { font-family: system-ui, sans-serif }
+.primary { background: var(--accent); color: white; border-color: var(--accent) }
+.primary:hover { background: #094c43 }
+main {
+  max-width: 1680px;
+  margin: auto;
+  padding: 1.75rem clamp(1rem, 4vw, 4rem);
+  display: flex;
+  align-items: flex-start;
+  gap: clamp(1rem, 2.4vw, 2.75rem);
+}
+nav {
+  position: sticky;
+  top: 1rem;
+  flex: 0 0 13.8rem;
+  max-height: calc(100vh - 2rem);
+  overflow: auto;
+  background: #183b39;
+  color: white;
+  padding: .85rem;
+  border-radius: .9rem;
+}
+nav small {
+  display: block;
+  padding: .45rem .7rem .8rem;
+  margin-bottom: .5rem;
+  color: #bce5db;
+  border-bottom: 1px solid #42605c;
+  overflow-wrap: anywhere;
+}
+nav button {
+  display: block;
+  width: 100%;
+  text-align: start;
+  background: transparent;
+  color: #e1eeea;
+  border: 0;
+  padding: .48rem .75rem;
+}
+nav button:hover { background: #28514b }
+nav button[aria-current] { background: #c5eddd; color: #123f34; font-weight: 700 }
+section { flex: 1; min-width: 0 }
+h1, h2 { line-height: 1.45; font-weight: 700 }
+h1 { font-size: clamp(1.6rem, 3vw, 2.15rem); margin-bottom: 1rem }
+.login, dialog, .scroll, .filters {
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: .9rem;
+  box-shadow: var(--shadow);
+}
+.login, dialog { padding: clamp(1.25rem, 3vw, 2rem); color: inherit }
+.login {
+  max-width: 29rem;
+  margin: clamp(1rem, 5vh, 4rem) auto;
+  border-top: .3rem solid var(--accent);
+}
+.login h1, dialog h2 { border-bottom: 1px solid var(--line); padding-bottom: .9rem }
+dialog { width: min(32rem, 94vw); max-height: 90vh; margin: auto }
+dialog::backdrop { background: rgb(12 31 34 / 62%) }
+label { display: block; font-weight: 500; margin: 1rem 0 }
+label input, label textarea, audio { display: block; width: 100%; margin-top: .35rem }
+input, textarea { font-weight: 400 }
+img { display: block; max-width: 100%; margin: 1rem auto }
+form button, #results > button { margin-inline-end: .35rem }
+.filters button { margin: 0 }
+.tools, .filters { display: flex; align-items: center; flex-wrap: wrap; gap: .55rem; margin-bottom: 1rem }
+.tools:empty { display: none }
+.filters { padding: .9rem }
+.filters input { flex: 1 1 10rem; min-width: 0 }
+.scroll { overflow: auto; max-height: 65vh; margin-bottom: .8rem }
+.scroll p { text-align: center; color: var(--muted); padding: 2.5rem 1rem }
+table { width: 100%; border-spacing: 0; white-space: nowrap; font-size: .94rem; font-variant-numeric: tabular-nums }
+th, td { text-align: start; padding: .7rem .95rem; border-bottom: 1px solid #e0e8e5 }
+th { position: sticky; top: 0; background: #e7efec; color: #304c45; font-weight: 700 }
+tr:nth-child(odd) td { background: #f8faf9 }
+tr:hover td { background: #edf6f2 }
+pre, output, #status { white-space: pre-wrap; overflow-wrap: anywhere }
+output { display: block; color: #883b19 }
+#status:not(:empty) { padding: .7rem 1rem; background: #fff2dc; border-inline-start: .25rem solid #aa641d; color: #753e0c }
+#status:empty { margin: 0 }
+[aria-busy=true] button { pointer-events: none; opacity: .65 }
+@media (max-width: 760px) {
+  main { display: block; padding: 1rem }
+  nav { display: flex; align-items: center; gap: .25rem; position: static; margin-bottom: 1.25rem; padding: .5rem; white-space: nowrap }
+  nav small { margin: 0; padding: .4rem; border: 0 }
+  nav button { flex: none; width: auto }
+  .filters input { flex-basis: 100% }
+  .login { margin: 1rem auto }
+}
+.filters label { display: inline-flex; align-items: center; gap: .4rem; margin: 0; color: var(--muted) }
+.page-number { font-size: 1rem; margin-block-end: .5rem; color: var(--muted) }
+.record-picker { margin: -.5rem 0 1rem; padding: .6rem; background: #f3f7f5; border-radius: .55rem }
+.record-picker summary { cursor: pointer; color: var(--accent) }
+.record-picker input { width: 65%; margin: .6rem 0; margin-inline-end: .35rem }
+.record-picker select, label select[multiple] { display: block; width: 100%; margin: .4rem 0 }
+.record-picker small { display: block; color: var(--muted) }
