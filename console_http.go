@@ -195,6 +195,7 @@ type panelRequest struct {
 		Data                                                   operationInput
 		IDs                                                    []string
 		Query, Cursor, Filter, Sort                            string
+		PageSize                                               *int
 		Desc                                                   bool
 	}
 	cookie    string
@@ -208,7 +209,7 @@ func (a *panelRequest) audit(outcome string) error {
 }
 func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
-	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'")
+	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; media-src data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 	h.Set("X-Content-Type-Options", "nosniff")
@@ -237,13 +238,20 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.Set("Content-Type", "text/html; charset=utf-8")
 			_ = panelTemplate.Execute(w, nil)
 			return
-		case "assets/app.js", "assets/app.css":
-			typ := "text/javascript"
-			if strings.HasSuffix(path, "css") {
-				typ = "text/css"
+		case "assets/app.js", "assets/app.css", "assets/fonts/Vazir.woff2", "assets/fonts/Vazir-Medium.woff2", "assets/fonts/Vazir-Bold.woff2":
+			typ := "text/javascript; charset=utf-8"
+			switch {
+			case strings.HasSuffix(path, ".css"):
+				typ = "text/css; charset=utf-8"
+			case strings.HasSuffix(path, ".woff2"):
+				typ = "font/woff2"
 			}
-			b, _ := panelFiles.ReadFile("web/console/" + strings.TrimPrefix(path, "assets/"))
-			h.Set("Content-Type", typ+"; charset=utf-8")
+			b, err := panelFiles.ReadFile("web/console/" + strings.TrimPrefix(path, "assets/"))
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			h.Set("Content-Type", typ)
 			w.Write(b)
 			return
 		}
