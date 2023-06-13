@@ -283,6 +283,13 @@ func (a *panelRequest) listView(v panelView) (any, int) {
 	if len(in.Query) > 128 || len(in.Filter) > 64 || len(in.Cursor) > 2048 {
 		return nil, 400
 	}
+	pageSize := 50
+	if in.PageSize != nil {
+		pageSize = *in.PageSize
+		if pageSize < 1 || pageSize > 100 {
+			return nil, 400
+		}
+	}
 	binding, _ := json.Marshal([]any{a.account, a.action, in.Sort, in.Desc, in.Query, in.Filter})
 	sign := func(payload string) string { return a.mac("cursor:" + string(binding) + payload) }
 	var cursor [2]string
@@ -344,12 +351,14 @@ func (a *panelRequest) listView(v panelView) (any, int) {
 	q := fmt.Sprintf(`SELECT row_to_json(v),v.%[1]s::text,v.id::text FROM (%[2]s) v
  WHERE ($1='' OR strpos(lower(row_to_json(v)::text),lower($1))>0)
  AND %[7]s
- AND ($4='' OR (v.%[1]s,v.id) %[3]s (nullif($3,'')::%[5]s,nullif($4,'')::%[6]s))
- ORDER BY v.%[1]s %[4]s,v.id %[4]s LIMIT 51`, sort, v.query, cmp, order, sortType, idType, filter)
+ AND ($4='' OR (v.%[1]s,v.id) %[3]s ((CASE WHEN $4='' THEN NULL ELSE $3::text END)::%[5]s,nullif($4,'')::%[6]s))
+ ORDER BY v.%[1]s %[4]s,v.id %[4]s`, sort, v.query, cmp, order, sortType, idType, filter)
 	args := []any{in.Query, in.Filter, cursor[0], cursor[1]}
 	if v.permission == "self" {
 		args = append(args, a.account, a.idle.Seconds(), a.lifetime.Seconds())
 	}
+	args = append(args, pageSize+1)
+	q += fmt.Sprintf(" LIMIT $%d", len(args))
 	rows, e := a.tx.Query(a.ctx, q, args...)
 	if e != nil {
 		return nil, 503
@@ -358,7 +367,7 @@ func (a *panelRequest) listView(v panelView) (any, int) {
 	items := []json.RawMessage{}
 	next := ""
 	for rows.Next() {
-		if len(items) == 50 {
+		if len(items) == pageSize {
 			b, _ := json.Marshal(cursor)
 			next = base64.RawURLEncoding.EncodeToString(b)
 			next += "." + sign(next)
@@ -374,7 +383,7 @@ func (a *panelRequest) listView(v panelView) (any, int) {
 		return nil, 503
 	}
 	a.details["count"] = len(items)
-	return map[string]any{"items": items, "next": next, "sort": v.sort}, 200
+	return map[string]any{"items": items, "next": next, "sort": sort, "page_size": pageSize}, 200
 }
 
 func safeSenderID(id string) bool { return bounded(id, 1, 64) && !strings.ContainsAny(id, "\n\r") }

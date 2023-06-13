@@ -55,7 +55,7 @@ func TestPanelConfiguration(t *testing.T) {
 
 func TestPanelBoundary(t *testing.T) {
 	p := panel{proxy: netip.MustParseAddr("192.0.2.1"), prefix: "/private/"}
-	for _, path := range []string{"/admin", "/panel", "/dashboard", "/health", "/private/", "/private/assets/app.js"} {
+	for _, path := range []string{"/admin", "/panel", "/dashboard", "/health", "/private/", "/private/assets/app.js", "/private/assets/fonts/Vazir.woff2", "/private/assets/fonts/Vazir-Medium.woff2", "/private/assets/fonts/Vazir-Bold.woff2"} {
 		r := httptest.NewRequest("GET", panelOrigin+path, nil)
 		r.RemoteAddr = "192.0.2.1:80"
 		w := httptest.NewRecorder()
@@ -68,6 +68,9 @@ func TestPanelBoundary(t *testing.T) {
 		w = httptest.NewRecorder()
 		p.ServeHTTP(w, r)
 		if strings.HasPrefix(path, p.prefix) {
+			if strings.HasSuffix(path, ".woff2") && (w.Header().Get("Content-Type") != "font/woff2" || !strings.HasPrefix(w.Body.String(), "wOF2") || !strings.Contains(w.Header().Get("Content-Security-Policy"), "font-src 'self'")) {
+				t.Fatal("invalid font response", path)
+			}
 			if w.Code != 200 || w.Body.Len() == 0 || w.Header().Get("Content-Security-Policy") == "" {
 				t.Fatal(path)
 			}
@@ -352,7 +355,33 @@ func TestPanelPostgres(t *testing.T) {
 	}
 	for path := range panelViews {
 		post(path, map[string]string{"Filter": customer}, 200)
-		post(path, map[string]string{"Query": "x", "Filter": "foo"}, 200)
+		empty := post(path, map[string]any{"Query": "no-such-fixture-row", "Filter": "foo", "PageSize": 1}, 200)
+		if items, ok := empty["items"].([]any); !ok || len(items) != 0 || empty["next"] != "" || empty["page_size"] != float64(1) {
+			t.Fatalf("%s returned an invalid empty page: %v", path, empty)
+		}
+	}
+	// Two matching rows tie on the default sort. The other two match only one filter.
+	_, e = owner.pool.Exec(ctx, `INSERT INTO senders(id, service_number, label, active) VALUES
+	 ('page-a','982100000001','page fixture',true), ('page-b','982100000002','page fixture',true),
+	 ('page-c','982100000003','page fixture',false), ('page-d','982100000004','other fixture',true)`)
+	must(e)
+	for _, desc := range []bool{false, true} {
+		params := map[string]any{"Query": "page fixture", "Filter": "true", "PageSize": 1, "Desc": desc}
+		want := []string{"page-a", "page-b"}
+		if desc {
+			want[0], want[1] = want[1], want[0]
+		}
+		for i, id := range want {
+			page := post("senders", params, 200)
+			rows := page["items"].([]any)
+			if len(rows) != 1 || rows[0].(map[string]any)["id"] != id || (page["next"] == "") != (i == len(want)-1) {
+				t.Fatalf("unexpected filtered senders page %d: %v", i+1, page)
+			}
+			params["Cursor"] = page["next"]
+			if i == 0 {
+				post("senders", map[string]any{"Query": "page fixture", "Filter": "false", "Desc": desc, "Cursor": page["next"]}, 400)
+			}
+		}
 	}
 	for i := 0; i < 5; i++ {
 		post("providers/balance", map[string]any{"Data": operationInput{Key: uuid()}}, 503)
@@ -372,6 +401,19 @@ func TestPanelPostgres(t *testing.T) {
 	}
 	post("audit", map[string]any{"Desc": true, "Cursor": next}, 200)
 	post("audit", map[string]string{"Cursor": next + "x"}, 400)
+	for _, invalid := range []int{0, -1, 101} {
+		post("audit", map[string]int{"PageSize": invalid}, 400)
+	}
+	firstPage := post("audit", map[string]any{"PageSize": 1, "Sort": "id"}, 200)
+	secondPage := post("audit", map[string]any{"PageSize": 1, "Sort": "id", "Cursor": firstPage["next"]}, 200)
+	for _, page := range []map[string]any{firstPage, secondPage} {
+		if len(page["items"].([]any)) != 1 || page["page_size"] != float64(1) || page["sort"] != "id" {
+			t.Fatal("incorrect audit page", page)
+		}
+	}
+	if firstPage["items"].([]any)[0].(map[string]any)["id"] == secondPage["items"].([]any)[0].(map[string]any)["id"] {
+		t.Fatal("audit continuation repeated the first row")
+	}
 	for _, secret := range []string{password, key["api_key"].(string), "mock-secret", token, cookie.Value} {
 		if strings.Contains(audit, secret) {
 			t.Fatal("audit leaked secret")
