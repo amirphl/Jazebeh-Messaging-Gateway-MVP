@@ -1,6 +1,8 @@
 # Production upgrade and first console installation using Fish
 
-This procedure starts from the reported production state on Ubuntu. The running gateway is `1.0.0-mvp`, the database has public migrations 001–003, the supplied image is `jazebeh-gateway-mvp:local` version `1.1.0`, and the checkout is `774d041`. The failed console installation left no schema or roles. The script at this revision uses local images without building or pulling. You do not need a new checkout to follow this guide.
+For a first upgrade, the historical starting point was gateway `1.0.0-mvp`, public migrations 001–003, checkout `774d041` and a supplied `jazebeh-gateway-mvp:local` image reporting `1.1.0`. Verify today's state in section 1 before choosing a procedure.
+
+**Resuming the December 30 installation?** The server transcript showed gateway 1.1.0, public migrations 001–009, administration migrations 1–3, and healthy app, database and console containers. It recorded creation, platform grant and activation for `amir`. The external health canary timed out. The successful HTTPS route checks used loopback and preceded the final console recreation. Start with the section 1 helpers and [verify the installed release](#13-verify-the-installed-release). Skip completed migrations, enrollment, wallet credits and deployments. The transcript does not establish a successful browser login, the effective write mode or live customer delivery.
 
 Run the Fish blocks **one at a time** in the same private terminal. Stop on any error or unexpected result. Only the blocks marked SQL run inside psql. Keep command recording off during credential setup. If you reconnect, repeat the helper definitions and read-only checks before resuming.
 
@@ -324,6 +326,17 @@ nano .env.admin
 
 Use the reported private IP without a port or CIDR. Reserve a stable address in the Nginx deployment and persist the network attachment. Recheck after any proxy replacement. Do not copy the historical gateway egress address. Keep port 8090 unpublished.
 
+For the shared Yamata edge, add the existing network to the **Nginx service in Yamata's Compose configuration**. Keep all its existing network memberships. Declare the additional network under top-level `networks`, for example:
+
+```yaml
+networks:
+  console_proxy:
+    external: true
+    name: jazebeh_console_proxy
+```
+
+Inspect the network's IPAM configuration (`docker network inspect jazebeh_console_proxy --format '{{json .IPAM.Config}}'`). For a network provisioned with an explicit subnet, reserve an available peer address and set `ipv4_address` under the Nginx service's `networks.console_proxy` entry. If the current network cannot support the reservation, plan the network change with the edge owner. In the meantime recheck the assigned peer after each replacement, update `ADMIN_PROXY_IP` if it changed and recreate only the console. Validate the effective Yamata Compose configuration with its normal beta files and environment. A manual network connection lasts only for that container.
+
 Fill the existing file using this table. Never paste secrets into chat or shell arguments. Preserve existing independent keys on a retry.
 
 | Field | Value |
@@ -422,7 +435,54 @@ console_compose run --rm --no-deps --pull never -T console admin-check
 and console_compose up -d --wait --wait-timeout 90 --no-build --no-deps --pull never --force-recreate console
 ```
 
-Back up the database, role definitions, secrets and proxy configuration after enrollment. On subsequent releases keep the same project name. The deployment script coordinates a running console automatically.
+If the real prefix appeared in a Git revision, generated diff or shared transcript, replace it. In a private terminal generate a fresh value with `openssl rand -hex 24`. Stage it in `.env.admin` and in both locations of the protected Nginx include. Keep only the include directive in the tracked Yamata template. Verify the include is mounted and readable by the Nginx configuration loader. Update the source used by the beta site generator as well as the active site so regeneration preserves the include. Keep a protected copy of the previous site outside included directories. Validate and recreate the console using the two commands above, then test and reload Nginx as in section 12. On validation failure restore the previous site before any reload and keep the console offline if the two configurations disagree. Confirm the former URL no longer serves the console.
+
+## 13. Verify the installed release
+
+From the gateway checkout on the server, define the section 1 helpers in the current Fish session. Run these read-only checks after the **last** console recreation or proxy change.
+
+```fish
+console_compose ps
+gateway_preflight
+console_compose run --rm --no-deps --pull never -T console admin-check
+echo "SELECT version FROM administration.schema_migrations ORDER BY version;" | gateway_sql
+gateway_compose exec -T app /app/jazebeh --version
+curl --noproxy '*' -fsS http://127.0.0.1:8080/health
+```
+
+For this release expect 1.1.0, administration versions 1, 2 and 3, three healthy services and a passing preflight and admin check. Verify public migrations and the running image ID with section 1. Match admission and sending flags to the intended operating mode. Only the gateway should publish a host port, bound to loopback.
+
+Check the local TLS virtual host with its real hostname. This Fish block reads the prefix privately and supplies URLs to curl on stdin. The three status codes, in order, should be **200, 404, 200** for gateway health, the bare prefix and the console entry page.
+
+```fish
+function check_edge_routes
+    read -s -P 'Private console prefix without slashes: ' -l prefix
+    or return 1
+    string match -qr '^[0-9a-f]{32,64}$' -- "$prefix"
+    or return 1
+    for route in /health "/$prefix" "/$prefix/"
+        printf 'url = "https://api.jazebeh.ir%s"\n' "$route" | curl --config - --noproxy '*' --resolve api.jazebeh.ir:443:127.0.0.1 --max-time 10 -s -o /dev/null -w '%{http_code}\n'
+        or return 1
+    end
+end
+check_edge_routes
+```
+
+From the administrator's workstation with the checkout, run `python3 scripts/production-canary.py --base https://api.jazebeh.ir` through normal DNS. This default mode only checks health. If it times out while the three local checks pass, verify DNS, TCP/443 reachability and TLS from that workstation before retrying. A local 502 on the console route calls for checking both containers' network membership and Docker DNS. If the entry page returns an unexpected 404, compare the configured prefix, trailing slash, host and trusted peer IP in private.
+
+Sign in from that workstation with the enrolled account. Complete the CAPTCHA, password, SMS and authenticator challenges, open a view allowed by its role, and confirm the displayed permissions and write mode match the intended configuration. For a platform administrator, confirm the session permissions include `configuration.update`. Checking the grant requires no change to admission or inbound processing. Sign out, verify that the protected view requires login again, and check the login and logout audit events on the next authorized session. Record the time, role, write mode and outcomes without recording the private URL, credentials or codes. Verify customer authentication with the section 1 sender check. Record delivery and billing separately using the authorized canary in section 6.
+
+After enrollment or a prefix change, run `gateway_backup` and require its checksum to pass. The database dump omits cluster roles. In the same private Fish session, with the section 1 umask, export them separately:
+
+```fish
+set roles_dump "$BACKUP_DIR"/roles-(date -u +%Y%m%dT%H%M%SZ).sql
+gateway_compose exec -T db sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" pg_dumpall --roles-only -U "$POSTGRES_USER"' > "$roles_dump"
+and test -s "$roles_dump"
+and sha256sum "$roles_dump" > "$roles_dump.sha256"
+and sha256sum -c "$roles_dump.sha256"
+```
+
+Protect the role export as a credential backup. Store encrypted off-host copies of the verified dumps and separately protect the gateway, console and operator settings, the persistent edge configuration and its private include. Verify recovery on an isolated database with provider traffic disabled. Record the backup identifiers and restore result in the private handoff. On later releases the deployment script coordinates a running console under the same Compose project.
 
 ## Recovery
 
