@@ -56,7 +56,7 @@ const labels = {
  Secret:['New provider secret','کلید محرمانه جدید'], Previous:['Previous customer UUID','شناسه مشتری قبلی'],
  Amount:['Amount (toman)','مبلغ (تومان)'], Original:['Original ledger UUID','شناسه تراکنش اصلی'],
  Idempotency:['Unique operation reference, reuse on retry','شناسه یکتای عملیات، ثابت در تلاش مجدد'],
- Message:['Message UUID','شناسه پیام'], Scopes:['Scopes, comma separated','مجوزها با جداکننده کاما'],
+ Message:['Message UUID','شناسه پیام'], Scopes:['Scopes','مجوزها'],
  Expires:['Expiration (RFC3339)','انقضا (RFC3339)'], Reason:['Reason (no secrets)','دلیل (بدون اطلاعات محرمانه)']
 }
 function message(text) {
@@ -146,7 +146,7 @@ function home(data) {
   profile=data
   nav.hidden=$('#logout').hidden=false
   $('#logout').textContent=t('Sign out','خروج')
-  nav.replaceChildren(el('small',data.username))
+  nav.replaceChildren(el('small',data.username,{dir:'auto'}))
   const allowed=modules.filter(([path,,,permission])=>permission==='self'||data.permissions.includes(permission||path.split('/')[0]+'.read'))
   for(const entry of allowed)nav.append(btn(t(entry[1],entry[2]),()=>openView(entry)))
   openView(current||allowed[0])
@@ -155,7 +155,10 @@ function openView(entry){
   if(busy)return
   current=entry;historyStack=[];page=''
   const [path,en,faLabel]=entry
-  for(const item of nav.querySelectorAll('button'))item.classList.toggle('selected',item.textContent===t(en,faLabel))
+  for(const item of nav.querySelectorAll('button')){
+    if(item.textContent===t(en,faLabel))item.setAttribute('aria-current','page')
+    else item.removeAttribute('aria-current')
+  }
   const tools=el('div',undefined,{className:'tools'})
   for(const action of actions){
     const op=action[0]
@@ -168,35 +171,110 @@ function openView(entry){
   for(const [v,title] of [['',t('Default order','ترتیب پیش‌فرض')],['id','ID']])sort.append(el('option',title,{value:v}))
   const dir=el('select',undefined,{name:'direction'})
   dir.append(el('option',t('Descending','نزولی'),{value:'desc'}),el('option',t('Ascending','صعودی'),{value:'asc'}))
-  filters.append(sort,dir,el('button',t('Apply','اعمال'),{className:'primary'}))
+  for(const [control,label] of [[filters.elements.Query,t('Search','جستجو')],[filters.elements.Filter,t('Exact value','مقدار دقیق')],[sort,t('Sort by','مرتب‌سازی بر اساس')],[dir,t('Sort direction','جهت مرتب‌سازی')]]){
+    control.setAttribute('aria-label',label)
+  }
+  const sizeLabel=el('label',t('Rows per page','تعداد ردیف در صفحه'))
+  const size=el('select',undefined,{name:'PageSize'})
+  for(const n of [10,25,50,100])size.append(el('option',String(n),{value:String(n),selected:n===50}))
+  sizeLabel.append(size)
+  filters.append(sort,dir,sizeLabel,el('button',t('Apply','اعمال'),{className:'primary'}))
   const applyFilters=()=>{
     if(busy)return
-    appliedFilters=Object.fromEntries(new FormData(filters))
-    historyStack=[];page='';load()
+    load('',[],Object.fromEntries(new FormData(filters)))
   }
   filters.onsubmit=e=>{e.preventDefault();applyFilters()}
-  view.replaceChildren(el('h1',t(en,faLabel)),tools,filters,el('div',undefined,{id:'results'}))
-  applyFilters()
+  view.replaceChildren(el('h1',t(en,faLabel),{id:'view-title'}),tools,filters,el('section',undefined,{id:'results'}))
+  appliedFilters=Object.fromEntries(new FormData(filters))
+  load()
 }
-async function load(){
-  const params=appliedFilters
-  const out=await request(current[0],{Query:params.Query,Filter:params.Filter,Sort:params.Sort,Desc:params.direction==='desc',Cursor:page})
+async function load(cursor=page,history=historyStack,params=appliedFilters){
+  const out=await request(current[0],{Query:params.Query,Filter:params.Filter,Sort:params.Sort,Desc:params.direction==='desc',Cursor:cursor,PageSize:Number(params.PageSize)})
   if(!out)return
+  appliedFilters=params;page=cursor;historyStack=history
   const root=$('#results'),wrap=el('div',undefined,{className:'scroll'}),table=el('table')
-  root.replaceChildren(wrap)
+  const heading=el('h2',t('Page ','صفحه ')+(historyStack.length+1),{className:'page-number',id:'page-title'})
+  root.setAttribute('aria-labelledby','view-title page-title')
+  root.replaceChildren(heading,wrap)
   if(out.items.length){
-    const head=el('tr')
-    for(const k of Object.keys(out.items[0]))head.append(el('th',fa && columns[k] || k.replaceAll('_',' ')))
-    table.append(head)
+    const keys=Object.keys(out.items[0])
+    const head=table.createTHead().insertRow()
+    for(const k of keys)head.append(el('th',fa && columns[k] || k.replaceAll('_',' '),{scope:'col'}))
+    const body=table.createTBody()
     for(const row of out.items){
-      const tr=el('tr')
-      for(const v of Object.values(row))tr.append(el('td',v===null?'—':typeof v==='boolean'?(v?t('Yes','بله'):t('No','خیر')):typeof v==='object'?JSON.stringify(v):String(v),{dir:'auto'}))
-      table.append(tr)
+      const tr=body.insertRow()
+      for(const k of keys){
+        const v=row[k]
+        tr.append(el('td',v==null?'—':typeof v==='boolean'?(v?t('Yes','بله'):t('No','خیر')):typeof v==='object'?JSON.stringify(v):String(v),{dir:'auto'}))
+      }
     }
+    table.setAttribute('aria-labelledby','view-title page-title')
     wrap.append(table)
   }else wrap.append(el('p',t('No matching records','موردی پیدا نشد')))
-  if(historyStack.length)root.append(btn(t('Previous','قبلی'),()=>{page=historyStack.pop();load()}))
-  if(out.next)root.append(btn(t('Next','بعدی'),()=>{historyStack.push(page);page=out.next;load()}))
+  if(historyStack.length)root.append(btn(t('Previous','قبلی'),()=>load(historyStack.at(-1),historyStack.slice(0,-1))))
+  if(out.next)root.append(btn(t('Next','بعدی'),()=>load(out.next,[...historyStack,page])))
+}
+function recordSource(op,key){
+  switch(key){
+    case 'Customer': case 'Previous': return 'customers'
+    case 'Sender': return op==='sender-create' ? null : 'senders'
+    case 'Key': return op==='key-revoke' ? 'keys' : 'providers'
+    case 'Message': return op==='inbound-content' ? 'inbound' : 'messages'
+    case 'Original': return 'wallets/ledger'
+    default: return null
+  }
+}
+
+// Keep the submitted ID editable for pasted lists and records outside the operator's readable views.
+function addRecordPicker(form,input,source,bulk){
+  if(!source || !profile.permissions.includes(panelReadPermission(source)))return
+  const picker=el('details',undefined,{className:'record-picker'})
+  const title=t(...labels[input.name])
+  picker.append(el('summary',t('Choose from records','انتخاب از فهرست')+' · '+title))
+  const search=el('input',undefined,{type:'search',maxLength:128,placeholder:t('Search records','جستجو در فهرست')})
+  search.setAttribute('aria-label',t('Search records','جستجو در فهرست')+' · '+title)
+  const select=el('select')
+  select.setAttribute('aria-label',title)
+  const status=el('small')
+  status.setAttribute('role','status')
+  let loaded=false, query='', next='', cursors=[]
+  const previous=btn(t('Previous','قبلی'),()=>fetchPage(query,cursors.at(-2),cursors.slice(0,-1)))
+  const more=btn(t('Next','بعدی'),()=>fetchPage(query,next,[...cursors,next]))
+  const find=btn(t('Search','جستجو'),()=>fetchPage(search.value,'',['']))
+  function renderPages(){
+    previous.hidden=cursors.length<2
+    more.hidden=!next
+  }
+  async function fetchPage(term,cursor,history){
+    const out=await request(source,{Query:term,Cursor:cursor,PageSize:25})
+    if(!out || !picker.isConnected)return
+    query=term;next=out.next;cursors=history;loaded=true
+    select.replaceChildren(el('option',t('Select a record','یک مورد انتخاب کنید'),{value:''}))
+    for(const row of out.items){
+      const description=[row.name,row.label,row.service_number,row.prefix,row.recipient,row.sender,row.operation,row.amount_toman].filter(value=>value!=null && value!=='')
+      select.append(el('option',[...description,row.id].join(' · '),{value:String(row.id),dir:'auto'}))
+    }
+    status.textContent=out.items.length ? t('Page ','صفحه ')+cursors.length : t('No matching records','موردی پیدا نشد')
+    renderPages()
+  }
+  select.onchange=()=>{
+    if(!select.value)return
+    if(bulk){
+      const ids=input.value.split('\n').map(id=>id.trim()).filter(Boolean)
+      if(!ids.includes(select.value) && ids.length>=25){message(t('Select up to 25 IDs','حداکثر ۲۵ شناسه انتخاب کنید'));return}
+      if(!ids.includes(select.value))ids.push(select.value)
+      input.value=ids.join('\n')
+    }else input.value=select.value
+    select.value=''
+  }
+  search.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();find.click()}}
+  picker.ontoggle=()=>{if(picker.open && !loaded)find.click()}
+  renderPages()
+  picker.append(search,find,select,status,previous,more)
+  form.append(picker)
+}
+function panelReadPermission(source){
+  return source.split('/')[0]+'.read'
 }
 function edit([op,en,faLabel,fields]){
   const form=$('dialog form'),read=op==='providers/balance'
@@ -207,15 +285,21 @@ function edit([op,en,faLabel,fields]){
     const k=f.replace('?','')
     if(bulk && (k==='Customer'||k==='Sender')){
       const label=el('label',t(...labels[k]))
-      label.append(el('textarea',undefined,{required:true,name:k,dir:'ltr',rows:4}))
+      const input=el('textarea',undefined,{required:true,name:k,dir:'ltr',rows:4})
+      label.append(input)
       form.append(label)
+      addRecordPicker(form,input,recordSource(op,k),true)
+      continue
+    }
+    if(k==='Scopes'){
+      const label=el('label',t(...labels.Scopes))
+      const scopes=el('select',undefined,{name:k,multiple:true,required:true})
+      for(const scope of profile.scopes)scopes.append(el('option',scope,{value:scope}))
+      label.append(scopes);form.append(label)
       continue
     }
     const input=field(form,k,(op==='provider-key-reactivate' && k==='Secret' ? t('Retired provider secret','کلید محرمانه قبلی') : t(...labels[k]))+(f.endsWith('?')?t(' (optional)',' (اختیاری)'):''),k==='Secret'?'password':'text',f.endsWith('?'))
-    if(k==='Scopes'){
-      input.placeholder=profile.scopes.join(',')
-      form.append(el('small',t('Allowed scopes','مجوزهای مجاز')+' · '+profile.scopes.join(', ')))
-    }
+    addRecordPicker(form,input,recordSource(op,k),false)
     if(k==='Amount')input.pattern='-?[0-9]+'
   }
   if(!read)field(form,'TOTP',t('Fresh authenticator code','کد جدید برنامه احراز هویت')).inputMode='numeric'
@@ -224,7 +308,9 @@ function edit([op,en,faLabel,fields]){
   form.onsubmit=async ev=>{
     ev.preventDefault()
     if(busy)return
-    const data=Object.fromEntries(new FormData(form)),totp=data.TOTP
+    const values=new FormData(form)
+    const data=Object.fromEntries(values),totp=data.TOTP
+    if(values.has('Scopes'))data.Scopes=values.getAll('Scopes').join(',')
     delete data.TOTP
     if(data.Amount){data.Amount=Number(data.Amount);if(!Number.isSafeInteger(data.Amount))return message(t('Invalid amount','مبلغ نامعتبر'))}
     let ids=[]
@@ -267,6 +353,7 @@ $('#lang').onclick=()=>{
   fa=!fa
   document.documentElement.lang=fa?'fa':'en'
   document.documentElement.dir=fa?'rtl':'ltr'
+  $('#lang').lang=fa?'en':'fa'
   $('#lang').textContent=t('فارسی','English')
   if(profile)home(profile);else if(csrf)login(!challenge);else start()
 }
